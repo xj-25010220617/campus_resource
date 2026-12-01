@@ -1,0 +1,23 @@
+[Unit]
+Description=Campus Resource Celery Beat (scheduler)
+After=network.target redis-server.service
+Wants=network.target
+
+[Service]
+Type=simple
+User=campus
+Group=campus
+WorkingDirectory=/opt/campus_resource/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/opt/campus_resource
+# 由 systemd 创建并授权 /var/lib/campus，用于保存 beat 调度状态
+StateDirectory=campus
+ExecStart=/opt/campus_resource/backend/venv/bin/celery -A config beat \
+    --loglevel=info \
+    --schedule=/var/lib/campus/celerybeat-schedule
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

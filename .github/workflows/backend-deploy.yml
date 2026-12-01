@@ -1,3 +1,6 @@
+# 注意：本工作流是现网（GitHub → SSH → 阿里云服务器）的部署方式。
+# 交付给学校后，请优先使用不依赖公网 SSH 的拉取式脚本：
+#   backend/scripts/deploy.sh
 name: Deploy Backend to Server
 
 on:
@@ -93,7 +96,14 @@ jobs:
             git reset --hard origin/main
 
             echo "3.5 重放本地补丁（OSS 预签名 / embedding 单例 / milvus 索引）"
-            bash /home/ubuntu/apps/patches/apply_fixes.sh || echo "警告：补丁脚本返回非 0，继续"
+            # 该补丁脚本不在仓库内，仅现网服务器存在；学校部署请使用
+            # backend/scripts/deploy.sh，不要依赖此步骤。
+            # 交付前需核对其内容是否已全部包含在仓库代码中，确认后删除本步骤。
+            if [ -f /home/ubuntu/apps/patches/apply_fixes.sh ]; then
+              bash /home/ubuntu/apps/patches/apply_fixes.sh || echo "警告：补丁脚本返回非 0，继续"
+            else
+              echo "未发现本地补丁脚本，跳过"
+            fi
 
             NEW_COMMIT=$(git rev-parse HEAD)
             echo "NEW_COMMIT=$NEW_COMMIT"

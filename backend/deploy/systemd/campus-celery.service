@@ -1,0 +1,22 @@
+[Unit]
+Description=Campus Resource Celery Worker
+After=network.target mysql.service redis-server.service
+Wants=network.target
+
+[Service]
+Type=simple
+User=campus
+Group=campus
+WorkingDirectory=/opt/campus_resource/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/opt/campus_resource
+ExecStart=/opt/campus_resource/backend/venv/bin/celery -A config worker \
+    --loglevel=info \
+    --concurrency=2
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

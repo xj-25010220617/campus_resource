@@ -1,0 +1,35 @@
+[Unit]
+Description=Campus Resource Django Backend (gunicorn)
+After=network.target mysql.service redis-server.service
+Wants=network.target
+
+[Service]
+Type=simple
+# 与代码目录属主保持一致，避免 git 拉取与运行用户权限冲突
+User=campus
+Group=campus
+WorkingDirectory=/opt/campus_resource/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# 固定 HOME，保证 HuggingFace / EasyOCR 模型缓存位于可预期目录，便于离线拷贝
+Environment=HOME=/opt/campus_resource
+# systemd 自动创建 /var/log/campus 并授予 campus 用户写权限
+LogsDirectory=campus
+# 端口必须与 deploy/nginx.conf 的 upstream 保持一致
+ExecStart=/opt/campus_resource/backend/venv/bin/gunicorn config.wsgi:application \
+    --bind 127.0.0.1:3000 \
+    --workers 4 \
+    --threads 2 \
+    --timeout 300 \
+    --graceful-timeout 60 \
+    --access-logfile /var/log/campus/access.log \
+    --error-logfile /var/log/campus/error.log \
+    --capture-output
+# 平滑重载：systemctl reload campus-backend
+ExecReload=/bin/kill -s HUP $MAINPID
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
