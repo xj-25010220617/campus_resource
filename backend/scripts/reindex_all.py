@@ -72,64 +72,55 @@ def _reindex_doc(doc_id: int):
 
 
 def rebuild_collection() -> bool:
-    """drop 并重建 collection，清空所有旧向量（含孤儿向量）。"""
-    from pymilvus import utility
-
+    """drop 并重建 collection，清空所有旧向量（含孤儿向量）。
+    通过 milvus_client 后端无关接口操作，sqlite / milvus 后端均适用。"""
     from utils.milvus import milvus_client
 
     milvus_client.connect()
     if not milvus_client.connected:
-        logger.error('Milvus 连接失败，请确认 MILVUS_URI 路径可写及 milvus-lite 已安装')
+        logger.error('向量库连接失败（后端=%s），请检查配置', milvus_client.backend_name)
         return False
 
-    name = milvus_client.COLLECTION_NAME
-    if utility.has_collection(name):
-        logger.info('发现旧 collection "%s"，准备删除...', name)
-        try:
-            utility.drop_collection(name)
-            logger.info('已删除旧 collection')
-        except Exception as e:
-            logger.error('删除旧 collection 失败: %s', e)
+    if milvus_client.count_entities() > 0 or milvus_client.get_collection_dim() is not None:
+        logger.info('发现旧向量集合（后端=%s），准备删除...', milvus_client.backend_name)
+        if not milvus_client.drop_collection():
+            logger.error('删除旧向量集合失败')
             return False
+        logger.info('已删除旧向量集合')
 
     ok = milvus_client.ensure_collection()
     if not ok:
-        logger.error('新建 collection 失败')
+        logger.error('新建向量集合失败')
         return False
-    logger.info('新 collection 就绪（dim=%s）', milvus_client.VECTOR_DIM)
+    logger.info('新向量集合就绪（后端=%s, dim=%s）', milvus_client.backend_name, milvus_client.VECTOR_DIM)
     return True
 
 
 def milvus_is_empty() -> bool:
-    """判断 Milvus 是否需要重建：collection 不存在、向量数为 0，或维度与当前
-    Embedding 配置不兼容（旧后端创建的集合，插入会报 expected dim X, got Y）。
+    """判断向量库是否需要重建：集合不存在、向量数为 0，或维度与当前
+    Embedding 配置不兼容（旧后端创建的集合，插入会维度不匹配）。
 
     CI/CD 用 --if-empty 调用时据此决定是否重建；判断过程异常时返回 True
     （按空处理），交由后续 rebuild_collection 重连并给出最终结论（连不上会非零退出）。
     """
-    from pymilvus import Collection, utility
-
     from utils.milvus import milvus_client
 
     try:
         milvus_client.connect()
         if not milvus_client.connected:
             return True
-        name = milvus_client.COLLECTION_NAME
-        if not utility.has_collection(name):
-            return True
-        if Collection(name).num_entities == 0:
+        if milvus_client.count_entities() == 0:
             return True
         existing_dim = milvus_client.get_collection_dim()
         if existing_dim is not None and existing_dim != milvus_client.VECTOR_DIM:
             logger.warning(
-                'Milvus 集合维度 %d 与当前 Embedding 配置 %d 维不一致，需重建',
+                '向量库维度 %d 与当前 Embedding 配置 %d 维不一致，需重建',
                 existing_dim, milvus_client.VECTOR_DIM,
             )
             return True
         return False
     except Exception as e:
-        logger.warning('判断 Milvus 是否为空失败，按空处理: %s', e)
+        logger.warning('判断向量库是否为空失败，按空处理: %s', e)
         return True
 
 

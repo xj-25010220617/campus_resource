@@ -1,8 +1,10 @@
 """
-Milvus 向量数据库封装
-- Collection 创建与管理
-- 文档 chunk 向量化入库
-- 向量相似度搜索
+向量库存储封装
+- VectorStoreClient 门面：按 settings.VECTOR_STORE_BACKEND 分发到
+  sqlite（默认，utils.vector_store_sqlite，多进程安全）或
+  milvus（原 Milvus Lite 实现，保留作回退兜底）
+- 对外接口与历史 MilvusClient 完全一致，调用方无感知
+- MilvusClient 类保持原实现不变：Collection 管理 / 入库 / 相似度搜索
 """
 import logging
 from typing import List, Optional
@@ -274,6 +276,103 @@ class MilvusClient:
         collection.delete(f'doc_id == {doc_id}')
         return True
 
+    # ------------------------------------------------------------------
+    # 集合级维护（供 reindex_all 重建/判空，与 SQLite 后端接口对齐）
+    # ------------------------------------------------------------------
+    def drop_collection(self) -> bool:
+        """删除整个集合（不存在时视为成功）。"""
+        if not self._connected:
+            self.connect()
+        if not self._connected:
+            return False
+        from pymilvus import utility
+        try:
+            if utility.has_collection(self.COLLECTION_NAME):
+                utility.drop_collection(self.COLLECTION_NAME)
+                logger.info(f'Milvus collection "{self.COLLECTION_NAME}" dropped')
+            return True
+        except Exception as e:
+            logger.error(f'删除 Milvus 集合失败: {e}')
+            return False
+
+    def count_entities(self) -> int:
+        """集合内向量总数；集合不存在或异常时返回 0（按空处理）。"""
+        if not self._connected:
+            self.connect()
+        if not self._connected:
+            return 0
+        try:
+            from pymilvus import Collection, utility
+            if not utility.has_collection(self.COLLECTION_NAME):
+                return 0
+            return int(Collection(name=self.COLLECTION_NAME).num_entities)
+        except Exception as e:
+            logger.warning(f'读取 Milvus 向量数失败，按空处理: {e}')
+            return 0
+
+
+class VectorStoreClient:
+    """
+    向量库门面：按 settings.VECTOR_STORE_BACKEND 选择后端。
+
+    - sqlite（默认）：numpy + SQLite(WAL) 自研实现，多进程读写安全，
+      解决 Milvus Lite 单进程 flock 锁导致 celery 索引任务永远连不上的问题。
+    - milvus：原 Milvus Lite 实现，保留作回退兜底（.env 设
+      VECTOR_STORE_BACKEND=milvus 即可切回，不改代码）。
+
+    对外接口与历史 MilvusClient 完全一致；COLLECTION_NAME / VECTOR_DIM
+    保持类属性可直接访问。
+    """
+
+    COLLECTION_NAME = 'campus_knowledge'
+    VECTOR_DIM = getattr(settings, 'EMBED_VECTOR_DIM', 768)
+
+    def __init__(self):
+        backend = getattr(settings, 'VECTOR_STORE_BACKEND', 'sqlite')
+        if backend == 'milvus':
+            self._impl = MilvusClient()
+            self.backend_name = 'milvus'
+        else:
+            if backend != 'sqlite':
+                logger.warning(f'未知 VECTOR_STORE_BACKEND={backend}，按 sqlite 处理')
+            from utils.vector_store_sqlite import SQLiteVectorBackend
+            self._impl = SQLiteVectorBackend()
+            self.backend_name = 'sqlite'
+        logger.info(f'向量库后端: {self.backend_name}')
+
+    @property
+    def connected(self) -> bool:
+        return self._impl.connected
+
+    def connect(self) -> bool:
+        return self._impl.connect()
+
+    def get_collection_dim(self) -> Optional[int]:
+        return self._impl.get_collection_dim()
+
+    def ensure_collection(self) -> bool:
+        return self._impl.ensure_collection()
+
+    def insert_chunks(self, chunks: List[dict], embeddings: List[List[float]]) -> List[str]:
+        return self._impl.insert_chunks(chunks, embeddings)
+
+    def search(
+        self,
+        query_embedding: List[float],
+        top_k: int = 10,
+        filter_ids: Optional[List[int]] = None,
+    ) -> List[dict]:
+        return self._impl.search(query_embedding, top_k=top_k, filter_ids=filter_ids)
+
+    def delete_by_doc(self, doc_id: int) -> bool:
+        return self._impl.delete_by_doc(doc_id)
+
+    def drop_collection(self) -> bool:
+        return self._impl.drop_collection()
+
+    def count_entities(self) -> int:
+        return self._impl.count_entities()
+
 
 # 全局单例
-milvus_client = MilvusClient()
+milvus_client = VectorStoreClient()

@@ -134,7 +134,7 @@ USE_I18N = True
 USE_TZ = True
 
 # Static files
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 # Default primary key field type
@@ -304,6 +304,14 @@ MILVUS_URI = config('MILVUS_URI', default=str(_Path.home() / '.campus_milvus.db'
 # 评测通过后再切本变量，出问题改回一条 env 即可回滚（需重启进程）。
 MILVUS_COLLECTION = config('MILVUS_COLLECTION', default='campus_knowledge')
 CHROMA_DB_PATH = _Path(config('CHROMA_DB_PATH', default=str(_Path.home() / '.campus_chroma_db')))
+
+# 向量存储后端开关：
+#   sqlite（默认）= numpy + SQLite(WAL) 自研实现，多进程读写安全。
+#     原 Milvus Lite 数据文件是单进程 flock 锁，gunicorn（检索）持锁后
+#     celery（索引）永远连不上，所有新文档索引必败——SQLite 后端彻底规避。
+#   milvus = 原 Milvus Lite 实现，仅作回退兜底（单进程场景可用）。
+VECTOR_STORE_BACKEND = config('VECTOR_STORE_BACKEND', default='sqlite')
+VECTOR_STORE_PATH = config('VECTOR_STORE_PATH', default=str(_Path.home() / '.campus_vectors.db'))
 
 # ------------------------------------------------------------------
 # Celery
