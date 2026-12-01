@@ -25,7 +25,9 @@ logger = logging.getLogger(__name__)
 class SQLiteVectorBackend:
     """SQLite 向量库后端。首次向量操作时懒连接，失败自动降级重试。"""
 
-    COLLECTION_NAME = 'campus_knowledge'
+    # 集合名与 MilvusClient 保持一致（settings.MILVUS_COLLECTION）；
+    # SQLite 侧真正的数据隔离靠 VECTOR_STORE_PATH 文件路径。
+    COLLECTION_NAME = getattr(settings, 'MILVUS_COLLECTION', 'campus_knowledge')
     # 向量维度唯一事实源：settings.EMBED_VECTOR_DIM（由 EMBED_BACKEND 派生，可 env 覆盖）。
     VECTOR_DIM = getattr(settings, 'EMBED_VECTOR_DIM', 768)
 
@@ -93,10 +95,17 @@ class SQLiteVectorBackend:
                         chunk_text  TEXT NOT NULL DEFAULT '',
                         page_number INTEGER NOT NULL DEFAULT 0,
                         seq_order   INTEGER NOT NULL DEFAULT 0,
+                        parent_index INTEGER NOT NULL DEFAULT -1,
                         embedding   BLOB NOT NULL
                     )
                     """
                 )
+                # 兼容 parent_index 字段引入前创建的旧库：缺列时补列，避免检索报错
+                cols = {r[1] for r in self._conn.execute('PRAGMA table_info(chunks)')}
+                if 'parent_index' not in cols:
+                    self._conn.execute(
+                        'ALTER TABLE chunks ADD COLUMN parent_index INTEGER NOT NULL DEFAULT -1'
+                    )
                 self._conn.execute(
                     'CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id)'
                 )
@@ -184,6 +193,7 @@ class SQLiteVectorBackend:
                 c.get('chunk_text', ''),
                 c.get('page_number', 0),
                 c.get('seq_order', 0),
+                int(c.get('parent_index', -1)),
                 np.asarray(e, dtype=np.float32).tobytes(),
             )
             for c, e in zip(chunks, embeddings)
@@ -191,8 +201,9 @@ class SQLiteVectorBackend:
         with self._lock:
             self._conn.executemany(
                 'INSERT OR REPLACE INTO chunks '
-                '(vector_id, doc_id, chunk_index, chunk_text, page_number, seq_order, embedding) '
-                'VALUES (?,?,?,?,?,?,?)',
+                '(vector_id, doc_id, chunk_index, chunk_text, page_number, seq_order, '
+                'parent_index, embedding) '
+                'VALUES (?,?,?,?,?,?,?,?)',
                 rows,
             )
             self._conn.commit()
@@ -216,7 +227,7 @@ class SQLiteVectorBackend:
         try:
             sql = (
                 'SELECT vector_id, doc_id, chunk_index, chunk_text, '
-                'page_number, seq_order, embedding FROM chunks'
+                'page_number, seq_order, parent_index, embedding FROM chunks'
             )
             params: tuple = ()
             if filter_ids:
@@ -231,7 +242,7 @@ class SQLiteVectorBackend:
                 return []
 
             mat = np.frombuffer(
-                b''.join(r[6] for r in rows), dtype=np.float32
+                b''.join(r[7] for r in rows), dtype=np.float32
             ).reshape(len(rows), -1)
             q = np.asarray(query_embedding, dtype=np.float32)
             if mat.shape[1] != q.shape[0]:
@@ -256,6 +267,7 @@ class SQLiteVectorBackend:
                     'chunk_text': rows[i][3],
                     'page_number': rows[i][4],
                     'seq_order': rows[i][5],
+                    'parent_index': rows[i][6],
                     'score': float(scores[i]),
                 }
                 for i in idx

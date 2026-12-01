@@ -320,12 +320,20 @@ class VectorStoreClient:
     - milvus：原 Milvus Lite 实现，保留作回退兜底（.env 设
       VECTOR_STORE_BACKEND=milvus 即可切回，不改代码）。
 
-    对外接口与历史 MilvusClient 完全一致；COLLECTION_NAME / VECTOR_DIM
-    保持类属性可直接访问。
+    对外接口与历史 MilvusClient 完全一致；VECTOR_DIM 保持类属性可直接访问，
+    COLLECTION_NAME 透传到实际后端（兼容 eval_retrieval 的运行时切换）。
     """
 
-    COLLECTION_NAME = 'campus_knowledge'
     VECTOR_DIM = getattr(settings, 'EMBED_VECTOR_DIM', 768)
+
+    @property
+    def COLLECTION_NAME(self):
+        return self._impl.COLLECTION_NAME
+
+    @COLLECTION_NAME.setter
+    def COLLECTION_NAME(self, name):
+        # scripts/eval_retrieval.py 会在运行时切换集合名做评测
+        self._impl.COLLECTION_NAME = name
 
     def __init__(self):
         backend = getattr(settings, 'VECTOR_STORE_BACKEND', 'sqlite')
