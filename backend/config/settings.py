@@ -45,9 +45,12 @@ INSTALLED_APPS = [
     # Third-party
     'rest_framework',
     'rest_framework_simplejwt',
+    'rest_framework_simplejwt.token_blacklist',
     'corsheaders',
     'django_filters',
     'drf_spectacular',
+    'drf_spectacular_sidecar',
+    'django_extensions',
     # Local apps
     'apps.accounts',
     'apps.classify',
@@ -160,6 +163,23 @@ REST_FRAMEWORK = {
         'rest_framework.filters.OrderingFilter',
     ],
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+    # 全局限流：接口级接口可覆盖/叠加（见 AskView / TokenObtainView 等）
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': '60/min',
+        'user': '300/min',
+        # 显式 scope — 由视图通过 throttle_scope 引用
+        'anon_ask': '30/min',        # 匿名问答：每 IP 每分钟 30 次
+        'anon_ask_burst': '5/min',   # 匿名突发：5 次/分钟
+        'login': '10/min',           # 登录：每 IP 每分钟 10 次，防暴力破解
+        'sms_send': '3/hour',        # 短信发送：每手机号每小时 3 条
+        'user_ask': '120/min',       # 登录用户问答：每用户每分钟 120 次
+        'upload': '30/min',          # 上传：每用户每分钟 30 次
+    },
+    'DEFAULT_THROTTLE_WAIT': None,  # 返回 429 而非阻塞等待
 }
 
 # JWT settings
@@ -168,6 +188,11 @@ SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(hours=2),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
     'AUTH_HEADER_TYPES': ('Bearer',),
+    # 刷新 refresh 时自动轮换并把旧 refresh token 加入黑名单
+    'ROTATE_REFRESH_TOKENS': True,
+    'BLACKLIST_AFTER_ROTATION': True,
+    # 验证时检查黑名单
+    'LEEWAY': 0,
 }
 
 # 缓存 — 文件缓存，跨进程共享，无需 Redis
@@ -208,6 +233,9 @@ SPECTACULAR_SETTINGS = {
     'COMPONENT_SPLIT_REQUEST': True,
     'SERVE_INCLUDE_SCHEMA': False,
     'OPERATION_ID_PREFIX': '',
+    # Swagger UI 静态资源走本地 sidecar，避免 jsdelivr CDN 不可达导致白屏
+    'SWAGGER_UI_DIST': 'SIDECAR',
+    'SWAGGER_UI_FAVICON_HREF': 'SIDECAR',
 }
 
 # OSS configuration (placeholder — 实际使用时在 .env 中配置)
@@ -225,10 +253,55 @@ QWEN_BASE_URL = config('QWEN_BASE_URL', default=config('DEEPSEEK_BASE_URL', defa
 QWEN_CHAT_MODEL = config('QWEN_CHAT_MODEL', default=config('DEEPSEEK_CHAT_MODEL', default='qwen-flash'))
 # 视觉（多模态）模型 — 图片内容识别/智能分类用，独立于文本对话模型
 QWEN_VL_MODEL = config('QWEN_VL_MODEL', default='qwen-vl-plus')
+# 视觉模型来源：
+#   off      关闭（默认）。图片分类走「本地 OCR + 文本模型」，不请求 VL 模型
+#   qwen     复用 QWEN_BASE_URL/QWEN_API_KEY + QWEN_VL_MODEL
+#   deepseek 使用下方独立 VISION_* 配置（云端 VL 或校内独立多模态服务）
+VISION_PROVIDER = config('VISION_PROVIDER', default='off')
+VISION_BASE_URL = config('VISION_BASE_URL', default='')
+VISION_API_KEY = config('VISION_API_KEY', default='')
+VISION_MODEL = config('VISION_MODEL', default='')
+# 轻量任务模型：意图路由兜底、查询解析、CRAG 判定、表格 SQL 等短调用。
+# 留空则复用 QWEN_CHAT_MODEL；学校 vLLM 场景建议设为更小/更快的模型。
+QWEN_LIGHT_MODEL = config('QWEN_LIGHT_MODEL', default=QWEN_CHAT_MODEL)
+
+# 关思考模式：
+#   auto          按 base_url 自动判断（deepseek→thinking，nsu/vllm→chat_template，其余 off）
+#   chat_template vLLM / Qwen3：chat_template_kwargs.enable_thinking=false
+#   thinking      DeepSeek：thinking.type=disabled
+#   off           不附加任何参数
+LLM_THINKING_MODE = config('LLM_THINKING_MODE', default='auto')
+# 非流式 / 流式最大重试次数；流式重试仅对连接类错误生效，且已输出内容后不再重试
+LLM_MAX_RETRIES = config('LLM_MAX_RETRIES', default=3, cast=int)
+LLM_STREAM_MAX_RETRIES = config('LLM_STREAM_MAX_RETRIES', default=1, cast=int)
+# 非流式请求超时后是否重试（学校端点并发有限，排队场景建议关闭）
+LLM_RETRY_ON_TIMEOUT = config('LLM_RETRY_ON_TIMEOUT', default=True, cast=bool)
+# SSE 强制解码字符集：vLLM 的 text/event-stream 常不带 charset，requests 会按 ISO-8859-1 解码导致中文乱码
+LLM_STREAM_ENCODING = config('LLM_STREAM_ENCODING', default='utf-8')
 
 # LLM Provider 切换（qwen=云端 OpenAI 兼容 / local=本地模型占位）
 # 后期本地部署问答模型时改 .env 的 LLM_PROVIDER=local 即可，不改代码。
 LLM_PROVIDER = config('LLM_PROVIDER', default='qwen')
+
+# 不走系统代理的内网域名（逗号分隔），用于学校内网模型/Embedding 服务
+HTTP_NO_PROXY_HOSTS = config('HTTP_NO_PROXY_HOSTS', default='')
+
+# 出站并发闸门：同时打到 LLM 端点的请求上限。学校 vLLM 实测有效并发仅约 2 路，
+# 超出后互相排队、首字延迟骤增；应用层先排队，避免把压力直接灌给模型。
+LLM_MAX_CONCURRENCY = config('LLM_MAX_CONCURRENCY', default=2, cast=int)
+# 排队等待槽位的最长秒数，超时按「服务繁忙」失败（流式抛 LLMTimeoutError）
+LLM_QUEUE_TIMEOUT = config('LLM_QUEUE_TIMEOUT', default=30.0, cast=float)
+
+# 推荐问题模板化：用命中文件标题/问题拼装 3 条推荐，不额外调用 LLM；
+# 关闭后回退到原来的 LLM 生成逻辑。
+SUGGEST_FROM_TEMPLATE = config('SUGGEST_FROM_TEMPLATE', default=True, cast=bool)
+
+# 单轮问答精确答案缓存：相同问题 + 相同角色/权限范围 + 相同命中文件时直接回放，
+# 只缓存最终答案文本，TTL 内（默认 5 分钟）有效；多轮对话与联网兜底不缓存。
+ANSWER_CACHE_ENABLED = config('ANSWER_CACHE_ENABLED', default=True, cast=bool)
+ANSWER_CACHE_TTL = config('ANSWER_CACHE_TTL', default=300, cast=int)
+# 并发生成相同问题时，后到请求等待首个请求完成并复用其缓存的最长秒数
+ANSWER_CACHE_WAIT_TIMEOUT = config('ANSWER_CACHE_WAIT_TIMEOUT', default=90.0, cast=float)
 
 # 意图路由 LLM 兜底：仅当正则/规则无法判断时调用一次短超时分类。
 # 关闭后路由完全走原有确定性规则（测试环境默认关闭，见 settings_test.py）。
@@ -260,7 +333,7 @@ CHUNK_CHILD_SIZE = config('CHUNK_CHILD_SIZE', default=350, cast=int)
 CHUNK_CHILD_OVERLAP = config('CHUNK_CHILD_OVERLAP', default=80, cast=int)
 CHUNK_PARENT_SIZE = config('CHUNK_PARENT_SIZE', default=1200, cast=int)
 
-# Embedding 后端切换（aliyun / local / mock）
+# Embedding 后端切换（aliyun / school / local / mock）
 EMBED_BACKEND = config('EMBED_BACKEND', default='local')
 ALIYUN_EMBED_API_KEY = config('ALIYUN_EMBED_API_KEY', default='')
 ALIYUN_EMBED_MODEL = config('ALIYUN_EMBED_MODEL', default='text-embedding-v4')
@@ -275,13 +348,22 @@ ALIYUN_EMBED_BASE_URL = config(
     'ALIYUN_EMBED_BASE_URL',
     default='https://dashscope.aliyuncs.com/compatible-mode/v1',
 )
+# 学校 OpenAI 兼容 Embedding（EMBED_BACKEND=school 时生效）。
+# 实测模型 nsu/Qwen3-Embedding-0.6B 输出 1024 维；学校接口单批 10 条更稳。
+SCHOOL_EMBED_BASE_URL = config(
+    'SCHOOL_EMBED_BASE_URL', default='https://token.nsu.edu.cn/v1',
+)
+SCHOOL_EMBED_API_KEY = config('SCHOOL_EMBED_API_KEY', default='')
+SCHOOL_EMBED_MODEL = config('SCHOOL_EMBED_MODEL', default='nsu/Qwen3-Embedding-0.6B')
+SCHOOL_EMBED_BATCH_SIZE = config('SCHOOL_EMBED_BATCH_SIZE', default=10, cast=int)
+SCHOOL_EMBED_MAX_CHARS = config('SCHOOL_EMBED_MAX_CHARS', default=2000, cast=int)
 LOCAL_EMBED_MODEL = config('LOCAL_EMBED_MODEL', default='BAAI/bge-base-zh-v1.5')
 
 # 向量维度：必须与 Embedding 后端实际输出一致，否则 Milvus 写入报维度不匹配
 # （MilvusException: expected dim X, got Y）导致文档永远到不了 indexed 状态。
-# 默认由 EMBED_BACKEND 派生：aliyun text-embedding-v3=1024；local bge-base-zh-v1.5 / mock=768。
+# 默认由 EMBED_BACKEND 派生：aliyun / school = 1024；local / mock = 768。
 # 更换其他维度的模型时在 .env 用 EMBED_VECTOR_DIM 显式覆盖，并运行 reindex_all 重建向量库。
-_EMBED_DIM_BY_BACKEND = {'aliyun': 1024, 'local': 768, 'mock': 768}
+_EMBED_DIM_BY_BACKEND = {'aliyun': 1024, 'school': 1024, 'local': 768, 'mock': 768}
 EMBED_VECTOR_DIM = int(config(
     'EMBED_VECTOR_DIM',
     default=_EMBED_DIM_BY_BACKEND.get(EMBED_BACKEND, 768),
@@ -329,36 +411,42 @@ CELERY_TASK_TRACK_STARTED = True
 # --- 阶段 6.4：队列拆分 ---
 # parse 队列：解析 + 分块 + Embedding + Milvus（重活，需 rate limit 防打百炼配额）
 # crawl 队列：官网爬虫（独立流量尖峰，避免阻塞索引队列）
-# faq   队列：FAQ 自动生成（低频、不阻塞主链路）
-# sys   队列：系统心跳 + 清理 + 版本识别（后台运维类）
+# faq   队列：保留兼容（FAQ 任务已迁到 llm_background）
+# sys   队列：系统心跳 + 清理（后台运维类）
+# llm_background：调用大模型的后台任务（FAQ 生成、时效判定、版本识别、自动关联）。
+#   必须由独立 worker 以 concurrency=1 消费，并设置 LLM_MAX_CONCURRENCY=1，
+#   避免后台任务占满用户问答仅有的 2 个出站槽位。
 if Queue is not None:
     # 注意：Celery 5 的配置键是 task_queues，namespace='CELERY' 下对应 Django 设置项
     # CELERY_TASK_QUEUES。写成 CELERY_QUEUES 不会被识别，worker 只会订阅默认
-    # 'celery' 队列，按业务路由到 parse/crawl/faq/sys 的任务将无人消费。
+    # 'celery' 队列，按业务路由到各队列的任务将无人消费。
     CELERY_TASK_QUEUES = (
         Queue('parse',  routing_key='parse.#'),
         Queue('crawl',  routing_key='crawl.#'),
         Queue('faq',    routing_key='faq.#'),
         Queue('sys',    routing_key='sys.#'),
+        Queue('llm_background', routing_key='llm_background.#'),
         Queue('default', routing_key='default.#'),  # 保留兜底
     )
 
 # 未显式指定队列的任务（如 debug_task）落到 default，确保有 worker 消费
 CELERY_TASK_DEFAULT_QUEUE = 'default'
+# 每个 worker 进程一次只预取 1 个任务，长任务不会把队列堵在本地内存里
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 
 # 任务 → 队列映射；shared_task 装饰器上 queue= 与这里二选一，
 # 两者都写是防御性配置——装饰器覆盖优先级更高，celery.py 的 beat_schedule 里
 # 动态取 task.queue 字段注入，不会被路由表覆盖。
 CELERY_TASK_ROUTES = {
     'apps.knowledge.tasks.index_document_task':           {'queue': 'parse'},
-    'apps.knowledge.tasks.extract_freshness_task':       {'queue': 'parse'},
-    'apps.knowledge.tasks.detect_version_task':          {'queue': 'sys'},
-    'apps.knowledge.tasks.auto_link_relations_task':    {'queue': 'sys'},
+    'apps.knowledge.tasks.extract_freshness_task':       {'queue': 'llm_background'},
+    'apps.knowledge.tasks.detect_version_task':          {'queue': 'llm_background'},
+    'apps.knowledge.tasks.auto_link_relations_task':    {'queue': 'llm_background'},
     'apps.knowledge.tasks.crawl_neusoft_website_task':  {'queue': 'crawl'},
     'apps.knowledge.tasks.refresh_daily_context_task':  {'queue': 'sys'},
     'apps.knowledge.tasks.cleanup_expired_upload_sessions_task': {'queue': 'sys'},
-    'apps.faq.tasks.generate_faq_weekly':               {'queue': 'faq'},
-    'apps.faq.tasks.generate_faq_from_website':         {'queue': 'faq'},
+    'apps.faq.tasks.generate_faq_weekly':               {'queue': 'llm_background'},
+    'apps.faq.tasks.generate_faq_from_website':         {'queue': 'llm_background'},
 }
 
 # Embedding rate limit：百炼免费额度每天 200w token，索引一条文档 ~50 次调用，
@@ -399,6 +487,10 @@ OCR_MAX_PAGES = config('OCR_MAX_PAGES', default=20, cast=int)
 # PDF 逐页判定阈值：单页文字层少于该字数即认为该页没有有效文字，转图片走 OCR。
 # 逐页判定（而非按全文判定）是混合型 PDF 扫描页不被跳过的前提。
 OCR_PAGE_MIN_TEXT_CHARS = config('OCR_PAGE_MIN_TEXT_CHARS', default=20, cast=int)
+# PDF 表格检测：PyMuPDF 的 page.find_tables() 在部分 PDF 上会触发段错误（segfault），
+# 且段错误无法被 try/except 捕获，会直接打死 worker 进程。默认关闭，
+# 需要时通过环境变量 PDF_ENABLE_TABLE_DETECTION=true 开启（表格将退化为普通文字层提取）。
+PDF_ENABLE_TABLE_DETECTION = config('PDF_ENABLE_TABLE_DETECTION', default=False, cast=bool)
 
 # FAQ 自动生成配置
 # ------------------------------------------------------------------
@@ -508,6 +600,24 @@ RAG_GRADER_SNIPPET_CHARS = config('RAG_GRADER_SNIPPET_CHARS', default=400, cast=
 RAG_GRADER_TIMEOUT = config('RAG_GRADER_TIMEOUT', default=8, cast=float)
 RAG_GRADER_CACHE_TTL = config('RAG_GRADER_CACHE_TTL', default=600, cast=int)
 
+# ------------------------------------------------------------------
+# 证据严谨模式（面向高校教师/领导等校内用户）
+# ------------------------------------------------------------------
+# 主要使用者是教师与领导，回答必须「有理有据、有原文支持、不得推测」。
+# 开启后整条问答链路按以下规则运行：
+#   1. 知识库无可靠命中 → 直接拒答，不调用 LLM、不走联网兜底；
+#   2. Prompt 强制逐句标注参考资料编号，关键数字/条款需引原文；
+#   3. 生成后做「引用覆盖 + 关键数字原文比对」核验，未通过则附核验提示；
+#   4. 强制启用检索充分性判定（CRAG），资料不足时禁止模型用常识补全。
+# 当前账号体系中教师与学生同为 user 角色，因此默认覆盖全部登录用户；
+# 如需恢复「仅领导严格、学生宽松」，把 SCOPE 设为 admin。
+STRICT_EVIDENCE_ENABLED = config('STRICT_EVIDENCE_ENABLED', default=True, cast=bool)
+STRICT_EVIDENCE_SCOPE = config('STRICT_EVIDENCE_SCOPE', default='all')
+STRICT_EVIDENCE_GRADER = config('STRICT_EVIDENCE_GRADER', default=True, cast=bool)
+STRICT_EVIDENCE_NUMERIC_CHECK = config(
+    'STRICT_EVIDENCE_NUMERIC_CHECK', default=True, cast=bool,
+)
+
 # 多问题查询分解（阶段 3.3）：命中"对比/分别/各学院/历年"等提示词时，
 # 先拆成最多 N 个子问题各自召回再合并。默认关闭。
 RAG_DECOMPOSE_ENABLED = config('RAG_DECOMPOSE_ENABLED', default=False, cast=bool)
@@ -519,6 +629,8 @@ RAG_DECOMPOSE_TIMEOUT = config('RAG_DECOMPOSE_TIMEOUT', default=8, cast=float)
 if 'test' in sys.argv:
     RAG_GRADER_ENABLED = False
     RAG_DECOMPOSE_ENABLED = False
+    # 严谨模式的充分性判定同样依赖真实模型，测试进程内关闭，避免用例外呼。
+    STRICT_EVIDENCE_GRADER = False
 
 # ------------------------------------------------------------------
 # 多轮对话摘要

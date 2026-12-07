@@ -13,7 +13,8 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=HOME=/opt/campus_resource
 ExecStart=/opt/campus_resource/backend/venv/bin/celery -A config worker \
     --loglevel=info \
-    --concurrency=2
+    --concurrency=2 \
+    -Q default,parse,crawl,faq,sys
 Restart=always
 RestartSec=5
 TimeoutStopSec=30

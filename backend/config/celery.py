@@ -32,7 +32,7 @@ app.conf.beat_schedule = {
     'generate-faq-weekly': {
         'task': 'apps.faq.tasks.generate_faq_weekly',
         'schedule': crontab(hour=3, minute=0, day_of_week=1),  # 每周一 03:00
-        'options': {'queue': 'faq'},
+        'options': {'queue': 'llm_background'},
     },
     'crawl-neusoft-website-daily': {
         'task': 'apps.knowledge.tasks.crawl_neusoft_website_task',

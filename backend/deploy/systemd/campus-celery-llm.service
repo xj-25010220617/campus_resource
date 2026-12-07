@@ -1,0 +1,25 @@
+[Unit]
+Description=Campus Resource Celery LLM Background Worker
+After=network.target mysql.service redis-server.service
+Wants=network.target
+
+[Service]
+Type=simple
+User=campus
+Group=campus
+WorkingDirectory=/opt/campus_resource/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/opt/campus_resource
+# 后台 LLM 任务独占 1 个出站槽位，给用户问答保留其余并发
+Environment=LLM_MAX_CONCURRENCY=1
+ExecStart=/opt/campus_resource/backend/venv/bin/celery -A config worker \
+    --loglevel=info \
+    -Q llm_background \
+    --concurrency=1
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
