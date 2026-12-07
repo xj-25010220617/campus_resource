@@ -507,7 +507,13 @@ def _pdf_page_tables(page_no: int, page) -> Tuple[str, int]:
 
     仅当 find_tables 可用且确实检测到表格时才返回结构化文本；
     老版本 PyMuPDF、无表格页、提取异常一律返回 ('', 0)，退回原生文字/OCR。
+
+    注意：page.find_tables() 在部分 PDF 上会触发段错误（segfault），且段错误
+    无法被 try/except 捕获，会直接打死进程。因此默认通过
+    settings.PDF_ENABLE_TABLE_DETECTION 关闭，开启前请确保 PyMuPDF 版本稳定。
     """
+    if not getattr(settings, 'PDF_ENABLE_TABLE_DETECTION', False):
+        return '', 0
     try:
         finder = page.find_tables()
         tables = finder.tables if finder else []

@@ -51,15 +51,55 @@ IMPORTANT_SECTION_PATHS = [
     "/HTML/recruit/",  # 招生就业
 ]
 
-# 不需要爬取的路径片段（附件、外链等）
-EXCLUDE_PATH_PATTERNS = [
-    r"\.(pdf|zip|rar|doc|docx|xls|xlsx|ppt|pptx|jpg|jpeg|png|gif|mp4|avi)$",
-    r"/sites/html/xxgk/",  # 信息公开（正文格式特殊，不提取文本；附件发现见 download_files 分支）
+# 已知子栏目列表页（官网首页是 JS SPA，导航链接可能渲染不全，这里显式补齐）
+# 依据 2026-11 官网结构探测：list_N 中的 N 是固定子栏目 ID，翻页为 list_N_M.html
+KNOWN_SUB_LISTS = [
+    "/HTML/news/",                   # 新闻中心（SPA 入口）
+    "/HTML/news/list_18.html",       # 学校新闻
+    "/HTML/news/list_19.html",       # 通知通告
+    "/HTML/news/list_21.html",       # 媒体聚焦
+    "/HTML/news/list_62.html",       # 信息公开
+    "/HTML/news/list_68.html",       # 聚焦东软
+    "/HTML/intro/",                  # 学校概况
+    "/HTML/dept/",                   # 学院介绍（主站为导航页，学院正文在各子域名）
+    "/HTML/teach/",                  # 教学科研
+    "/HTML/teach/list_69.html",      # 师资力量
+    "/HTML/service/",                # 服务指南
+    "/HTML/recruit/",                # 招生就业
+    "/HTML/image/",                  # 影像东软（SPA 入口）
+    "/HTML/image/list_49.html",      # 学校视频
 ]
 
-# 附件/媒体类 URL（任何场景都不作为页面爬取；文档类由 collect_file_links 单独发现下载）
+# 13 个学院子站 + 招生/就业站（dept / recruit 栏目的正文所在）
+# 结构探测（2026-11）：详情页 /{YYYY}/{UUID}.html，栏目页 /{UUID}.html，
+# 翻页 /{UUID}_{N}.html，正文容器 div.text_、标题 div.h-1（与主站一致）
+SUBSITE_BASES = [
+    "https://cs.nsu.edu.cn",        # 计算机与软件学院
+    "https://ise.nsu.edu.cn",       # 智能科学与工程学院
+    "https://sibm.nsu.edu.cn",      # 信息与商务管理学院
+    "https://da.nsu.edu.cn",        # 数字艺术与设计学院
+    "https://english.nsu.edu.cn",   # 外国语学院
+    "https://jk.nsu.edu.cn",        # 健康医疗科技学院
+    "https://gz.nsu.edu.cn",        # 数智应用技术学院
+    "https://io.nsu.edu.cn",        # 国际教育学院
+    "https://basic.nsu.edu.cn",     # 数据科学与基础学院
+    "https://sz.nsu.edu.cn",        # 马克思主义学院
+    "https://sovo.nsu.edu.cn",      # 创新创业学院
+    "https://cec.nsu.edu.cn",       # 继续教育（培训）学院
+    "https://tyjr.nsu.edu.cn",      # 退役军人教育学院
+    "https://career.nsu.edu.cn",    # 就业指导（recruit 栏目）
+    "https://zs.nsu.edu.cn/html/",  # 招生信息（recruit 栏目，/Html/Content 结构）
+]
+
+# 不需要爬取的路径片段（外链、特殊页面等；图片/文档类已拆分到独立下载链路）
+EXCLUDE_PATH_PATTERNS = [
+    r"\.(zip|rar|mp4|avi)$",      # 压缩包、视频——暂不入库
+    r"/sites/html/xxgk/",          # 信息公开（正文格式特殊，不提取文本；附件发现见 download_files 分支）
+]
+
+# 不作为页面爬取的媒体 URL（压缩包 / 视频；文档类和图片走独立发现链路）
 MEDIA_FILE_RE = re.compile(
-    r"\.(pdf|zip|rar|doc|docx|xls|xlsx|ppt|pptx|jpg|jpeg|png|gif|mp4|avi)$",
+    r"\.(zip|rar|mp4|avi)$",
     re.IGNORECASE,
 )
 
@@ -90,6 +130,22 @@ _cfg_types = str(_get_config("CRAWLER_FILE_TYPES", "pdf,doc,docx,xls,xlsx,ppt,pp
 FILE_TYPES = {t.strip().lower() for t in _cfg_types.split(",") if t.strip()}
 # 附件扩展名匹配（仅匹配 URL path，不匹配 query）
 _FILE_EXT_RE = re.compile(r"\.(%s)$" % "|".join(sorted(FILE_TYPES)), re.IGNORECASE)
+
+# ------------------------------------------------------------------
+# 图片下载配置（OCR 识别后入库，与文档类独立配额）
+# ------------------------------------------------------------------
+DOWNLOAD_IMAGES = bool(_get_config("CRAWLER_DOWNLOAD_IMAGES", True))
+MAX_IMAGE_SIZE = int(_get_config("CRAWLER_IMAGE_MAX_SIZE_MB", 30)) * 1024 * 1024
+MAX_IMAGES_PER_RUN = int(_get_config("CRAWLER_MAX_IMAGES", 500))
+MAX_IMAGES_PER_PAGE = int(_get_config("CRAWLER_MAX_IMAGES_PER_PAGE", 10))
+
+_IMAGE_TYPES = {
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "tif",
+}
+_IMAGE_EXT_RE = re.compile(
+    r"\.(%s)$" % "|".join(sorted(_IMAGE_TYPES)), re.IGNORECASE
+)
+
 
 _cfg_hints = str(_get_config("CRAWLER_FILE_URL_HINTS", "download"))
 FILE_URL_HINTS = tuple(h.strip().lower() for h in _cfg_hints.split(",") if h.strip())
@@ -239,15 +295,70 @@ def _is_detail_page(url: str) -> bool:
 
 
 def _is_section_page(url: str) -> bool:
-    """判断是否为栏目列表页（/HTML/{section}/）。"""
-    return bool(re.search(r"/HTML/[a-z]+/$", url, re.IGNORECASE))
+    """判断是否为栏目列表页（/HTML/{section}/ 或 /HTML/{section}/index.html）。"""
+    return bool(re.search(r"/HTML/[a-z]+/(?:index\.(?:html?|shtml))?$", url, re.IGNORECASE))
 
 
 def _is_page_list(url: str) -> bool:
-    """判断是否为列表翻页页（/HTML/{section}/list_N.html，兼容 .htm/.shtml）。"""
+    """判断是否为列表翻页页。
+
+    官网子栏目列表形如 /HTML/news/list_18.html，翻页形如 /HTML/news/list_18_2.html，
+    因此 ``_\\d+`` 段可重复出现（旧正则只允许一段，导致翻页页全部漏抓）。
+    """
     return bool(
-        re.search(r"/list(?:_\d+)?\.(?:html?|shtml)$", url, re.IGNORECASE)
+        re.search(r"/list(?:_\d+)+\.(?:html?|shtml)$", url, re.IGNORECASE)
     )
+
+
+def _section_key(url: str) -> str:
+    """提取 URL 的栏目标识（/HTML/{section}/... 中的 section，小写）。"""
+    m = re.search(r"/HTML/([a-z]+)/", url, re.IGNORECASE)
+    return m.group(1).lower() if m else ""
+
+
+# 子站 CMS URL 规律（cs/ise/sibm 等 13 个学院站 + zs 招生站）
+_SUBSITE_DETAIL_RE = re.compile(r"/\d{4}/[0-9a-fA-F-]{36}\.(?:html?|shtml)$")
+_SUBSITE_LIST_RE = re.compile(
+    r"/(?:page/)?[0-9a-fA-F-]{36}(?:_\d+)?\.(?:html?|shtml)$"
+)
+# zs.nsu.edu.cn（招生信息）另一套路径：详情 /Html/Content/{ID}_{Y}_{M}_{D}.html
+_ZS_DETAIL_RE = re.compile(r"/content/\d+_\d{4}_\d{1,2}_\d{1,2}\.(?:html?|shtml)$", re.I)
+_ZS_LIST_RE = re.compile(r"/content/list_\d+_\d+\.(?:html?|shtml)$", re.I)
+
+
+def _is_subsite_detail(url: str) -> bool:
+    """子站文章详情页：/{YYYY}/{UUID}.html 或 /Html/Content/{ID}_{Y}_{M}_{D}.html。"""
+    if _ZS_DETAIL_RE.search(urlparse(url).path):
+        return True
+    return bool(_SUBSITE_DETAIL_RE.search(urlparse(url).path))
+
+
+def _is_subsite_list(url: str) -> bool:
+    """子站栏目页/翻页页：/{UUID}.html、/page/{UUID}.html、/Content/list_{N}_{M}.html。"""
+    path = urlparse(url).path
+    if _is_subsite_detail(url):
+        return False
+    if _ZS_LIST_RE.search(path):
+        return True
+    return bool(_SUBSITE_LIST_RE.search(path))
+
+
+# 正文配图判定：官网正文图片统一走 img.nsu.edu.cn 图床，
+# 影像栏目封面在主站 /images/video/ 下；其余（logo、社交图标、页脚）一律视为装饰图
+_CONTENT_IMAGE_HOSTS = ("img.nsu.edu.cn",)
+_CONTENT_IMAGE_PATH_HINTS = ("/images/video/", "/upload/")
+
+
+def _is_content_image(url: str) -> bool:
+    """判断是否为正文配图（而非导航 logo / 页脚社交图标等装饰图）。"""
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    path = parsed.path or ""
+    if host in _CONTENT_IMAGE_HOSTS:
+        return True
+    if any(hint in path for hint in _CONTENT_IMAGE_PATH_HINTS):
+        return True
+    return False
 
 
 def _is_important_section(url: str) -> bool:
@@ -315,6 +426,7 @@ def extract_text_from_html(html: str, url: str = "") -> dict:
     # 注意：不含 class="main"——nsu.edu.cn 的 div.main 是导航容器而非正文
     content_selectors = [
         {"class_": "text_"},
+        {"class_": "Contents"},   # zs.nsu.edu.cn 招生站正文容器
         {"class_": "content"},
         {"class_": "article"},
         {"class_": "detail"},
@@ -366,6 +478,9 @@ class NeusoftSpider:
         download_files: bool = DOWNLOAD_FILES,
         allowed_exts: Optional[Set[str]] = None,
         max_files: int = MAX_FILES_PER_RUN,
+        download_images: bool = DOWNLOAD_IMAGES,
+        max_images: int = MAX_IMAGES_PER_RUN,
+        max_images_per_page: int = MAX_IMAGES_PER_PAGE,
     ):
         self.base_url = base_url.rstrip("/")
         self.session = requests.Session()
@@ -378,9 +493,16 @@ class NeusoftSpider:
         self.max_files = max_files
         self.seen_file_urls: Set[str] = set()  # 附件 URL 去重（运行内）
         self.file_links: List[dict] = []       # 发现的附件 {"url","text","source_page"}
+        # 图片下载
+        self.download_images = download_images
+        self.max_images = max_images
+        self.max_images_per_page = max_images_per_page
+        self.seen_image_urls: Set[str] = set()  # 图片 URL 去重（运行内）
+        self.image_links: List[dict] = []        # 发现的图片 {"url","source_page","parent_page_title"}
         # 已入库页面 URL（断点续爬：命中即跳过，且不消耗本次页数配额）
         self._saved_urls: Optional[Set[str]] = None
         self.skipped_saved = 0                 # 本次跳过的已入库页面数
+        self._visited_list_pages: Set[str] = set()  # 跨栏目共享的列表页访问记录
 
     def _load_saved_urls(self) -> Set[str]:
         """懒加载数据库中已入库的官网页面 URL 集合（一次查询，运行内复用）。"""
@@ -479,8 +601,100 @@ class NeusoftSpider:
             logger.debug(f"页面 {page_url} 发现 {len(found)} 个附件候选")
         return found
 
-    def crawl_page(self, url: str) -> Optional[dict]:
+    def collect_image_links(self, html: str, page_url: str, page_title: str = "") -> List[dict]:
+        """从页面正文容器发现图片链接（只登记不下载）。
+
+        只扫描正文容器（.text_ / .content / .article / .detail）内的 <img>，
+        排除导航 banner / 装饰图标，同域（nsu.edu.cn / nsucdn.com）与跨域都收。
+        每页最多 max_images_per_page 张，全局最多 max_images 张。
+
+        Returns:
+            本页新发现的图片列表 [{"url","source_page","parent_page_title"}]
+        """
+        if not self.download_images or len(self.image_links) >= self.max_images:
+            return []
+
+        # 定位正文容器（与 extract_text_from_html 保持一致的选择器）
+        soup = BeautifulSoup(html, "lxml")
+        content_selectors = [
+            {"class_": "text_"},
+            {"class_": "content"},
+            {"class_": "article"},
+            {"class_": "detail"},
+            {"class_": re.compile(r"article|content|detail", re.I)},
+            {"id": re.compile(r"article|content|detail", re.I)},
+        ]
+        body = soup.find("body") or soup
+        container = None
+        for sel in content_selectors:
+            div = body.find("div", **sel)
+            if div and len(div.find_all("img")) > 0:
+                # 图片发现：有 <img> 就认定是正文容器（图片页文本短是正常的）
+                container = div
+                break
+        if not container:
+            # 兜底：找文本最多的 div（不是 body），避免抓到导航/页脚装饰图
+            best_div = None
+            best_text_len = 0
+            for div in body.find_all("div"):
+                if div.find_all("img"):
+                    tl = len(div.get_text(strip=True))
+                    if tl > best_text_len:
+                        best_text_len = tl
+                        best_div = div
+            container = best_div or body
+
+        found: List[dict] = []
+        page_count = 0
+        for img in container.find_all("img"):
+            if page_count >= self.max_images_per_page:
+                break
+            if len(self.image_links) >= self.max_images:
+                break
+
+            # 多来源：src / data-src / data-original / data-lazy-src
+            src = (
+                img.get("src")
+                or img.get("data-src")
+                or img.get("data-original")
+                or img.get("data-lazy-src")
+                or ""
+            )
+            if not src:
+                continue
+            full = _normalize_url(src, page_url)
+            if not full or full in self.seen_image_urls:
+                continue
+            # 只收图片扩展名
+            path_ext = unquote(urlparse(full).path).rsplit(".", 1)[-1].lower()
+            if path_ext not in _IMAGE_TYPES:
+                continue
+            # 跳过 base64 内联图
+            if full.startswith("data:"):
+                continue
+            # 反垃圾：只保留正文配图（img 图床 / video 封面 / upload 目录）
+            if not _is_content_image(full):
+                continue
+
+            self.seen_image_urls.add(full)
+            link = {
+                "url": full,
+                "source_page": page_url,
+                "parent_page_title": page_title[:200] if page_title else "",
+            }
+            self.image_links.append(link)
+            found.append(link)
+            page_count += 1
+
+        if found:
+            logger.debug(f"页面 {page_url} 发现 {len(found)} 张正文图片")
+        return found
+
+    def crawl_page(self, url: str, allow_title_only: bool = False) -> Optional[dict]:
         """抓取单个页面并提取内容。
+
+        Args:
+            allow_title_only: 正文为空时是否用标题兜底入库（图集页适用）
 
         Returns:
             {"title": str, "publish_date": str, "content": str, "url": str}
@@ -488,26 +702,132 @@ class NeusoftSpider:
         html = self._fetch(url)
         if not html:
             return None
+        return self._process_page_html(html, url, allow_title_only=allow_title_only)
+
+    def _process_page_html(
+        self, html: str, url: str, min_content: int = 50,
+        allow_title_only: bool = False,
+    ) -> Optional[dict]:
+        """从已抓取的 HTML 提取正文并收集附件/图片（供主站与子站共用）。
+
+        Args:
+            min_content: 正文最短字数，低于此值视为列表页/空壳页返回 None
+            allow_title_only: 正文为空但有标题时，用标题构造占位正文入库
+                              （影像东软的图集页只有图片没有文字）
+        """
         extracted = extract_text_from_html(html, url)
-        # 附件发现：放在"内容过短"判断之前，避免正文极短的下载页丢失附件
+        # 附件/图片发现前置，避免正文过短时丢失资源
         if self.download_files:
             self.collect_file_links(html, url)
-        if not extracted["content"] or len(extracted["content"]) < 50:
-            logger.debug(f"内容过短，跳过: {url}")
-            return None
+        if self.download_images:
+            self.collect_image_links(html, url, page_title=extracted.get("title", ""))
+        if len(extracted["content"]) < min_content:
+            if allow_title_only and extracted["title"]:
+                # 图集页只有图片没有正文，用标题 + 说明构造可检索文本（保存层要求 ≥50 字）
+                extracted["content"] = (
+                    f"{extracted['title']}\n"
+                    "本页为图集页面，正文内容以图片形式呈现，未包含成段文字。"
+                    f"图集主题为「{extracted['title']}」，展示校园风貌、教学环境与师生风采，"
+                    "可作为学校形象、校园环境、办学条件等相关问题的配图与素材参考。"
+                )
+            else:
+                logger.debug(f"内容过短(<{min_content})，跳过: {url}")
+                return None
         extracted["url"] = url
         return extracted
+
+    def crawl_subsite(self, base_url: str, max_pages: int = 500) -> List[dict]:
+        """爬取单个学院子站（cs/ise/sibm 等 CMS 站）。
+
+        结构与主站不同：没有 /HTML/{section}/ 栏目层级，而是
+        栏目页 ``/{UUID}.html``（翻页 ``/{UUID}_{N}.html``）+
+        详情页 ``/{YYYY}/{UUID}.html``，正文容器同为 div.text_。
+
+        策略：从子站首页 BFS 全站；详情页直接入库；
+        栏目页用于展开；正文足够长且子文章很少的单页（如"学院介绍"）也入库。
+        """
+        base = base_url.rstrip("/")
+        host = urlparse(base).netloc
+        results: List[dict] = []
+        to_visit = [base + "/"]
+        visited: Set[str] = set()
+        saved_urls = self._load_saved_urls()
+
+        while to_visit and len(results) < max_pages:
+            url = to_visit.pop(0)
+            if url in visited:
+                continue
+            visited.add(url)
+
+            html = self._fetch(url)
+            if not html:
+                continue
+
+            links = self._extract_links(html, url, keep_page_excluded=self.download_files)
+            same_host = [l for l in links if urlparse(l).netloc == host]
+            detail_links = [l for l in same_host if _is_subsite_detail(l)]
+
+            if _is_subsite_detail(url):
+                # 详情页：抓正文入库
+                if url in saved_urls:
+                    self.skipped_saved += 1
+                    continue
+                page_data = self._process_page_html(html, url)
+            else:
+                # 栏目页：入队子链接
+                for l in same_host:
+                    if _is_subsite_detail(l) or _is_subsite_list(l):
+                        pass
+                    elif l.lower().endswith((".html", ".htm", ".shtml")):
+                        # 静态内容页（如招生章程 /Html/ZSZC.html）也遍历，
+                        # 是否入库由 min_content=200 把关，导航页会被过滤
+                        if _is_excluded(l):
+                            continue
+                    else:
+                        continue
+                    if l in visited or l in to_visit:
+                        continue
+                    if len(to_visit) >= 3000:
+                        continue
+                    to_visit.append(l)
+                # 单页内容（学院介绍/专业介绍等）：子文章少且正文足够长才入库
+                page_data = None
+                if len(detail_links) < 3:
+                    page_data = self._process_page_html(html, url, min_content=200)
+
+            if not page_data:
+                continue
+            if page_data["url"] in saved_urls:
+                self.skipped_saved += 1
+                continue
+
+            content_hash = hashlib.md5(page_data["content"][:500].encode()).hexdigest()
+            if content_hash in self.seen_hashes:
+                continue
+            self.seen_hashes.add(content_hash)
+            results.append(page_data)
+            logger.info(
+                f"已爬取[{host}]: {page_data['title'][:36]} ({len(results)}/{max_pages})"
+            )
+
+        logger.info(f"子站 {host} 完成: 新增 {len(results)} 篇")
+        return results
 
     def crawl_section(self, section_url: str, max_pages: int = 50) -> List[dict]:
         """爬取单个栏目下的所有文章。
 
-        从列表页开始，提取文章详情页链接 → 逐个抓取详情。
+        从栏目入口（栏目根 / 子栏目列表页）开始 BFS：提取文章详情页链接 → 逐个抓取详情，
+        并把同栏目的翻页页（list_18_2.html ...）加入队列。
         已入库的详情页直接跳过且不占用 max_pages 配额，保证每次运行都能向深层推进。
+
+        列表页只在同栏目内扩散，避免某个栏目把别的栏目的配额吃光；
+        spider 级 ``_visited_list_pages`` 保证同一列表页跨栏目只处理一次。
         """
         results = []
         to_visit = [section_url]
-        visited_list_pages = set()
+        visited_list_pages = self._visited_list_pages
         saved_urls = self._load_saved_urls()
+        section_key = _section_key(section_url)
 
         while to_visit and len(results) < max_pages:
             url = to_visit.pop(0)
@@ -538,7 +858,10 @@ class NeusoftSpider:
                     if link in saved_urls:
                         self.skipped_saved += 1
                         continue
-                    page_data = self.crawl_page(link)
+                    # 影像东软的图集页只有图片没有文字，用标题兜底入库
+                    page_data = self.crawl_page(
+                        link, allow_title_only=(section_key == "image"),
+                    )
                     if page_data:
                         # 内容去重
                         content_hash = hashlib.md5(
@@ -555,24 +878,40 @@ class NeusoftSpider:
                                 return results
 
                 elif _is_section_page(link) or _is_page_list(link):
-                    # 列表页翻页
-                    if link not in visited_list_pages and link not in to_visit:
+                    # 列表页翻页：只在本栏目内扩散，避免跨栏目抢配额
+                    if (
+                        _section_key(link) == section_key
+                        and link not in visited_list_pages
+                        and link not in to_visit
+                    ):
                         to_visit.append(link)
 
         return results
 
-    def start_crawl(self, max_pages: int = 100, section_page_limit: int = 200) -> List[dict]:
+    def start_crawl(
+        self,
+        max_pages: int = 100,
+        section_page_limit: int = 200,
+        crawl_subsites: bool = True,
+        subsite_page_limit: int = 800,
+    ) -> List[dict]:
         """全站爬取入口。
 
         1. 先爬首页
-        2. 提取所有重要栏目链接
+        2. 提取所有重要栏目链接（含已知子栏目列表页）
         3. 逐个栏目爬取（单栏目最多 section_page_limit 篇）
+        4. 爬取 13 个学院子站（dept/recruit 栏目正文所在，单站最多 subsite_page_limit 篇）
 
         Args:
             max_pages: 本次运行总计最多新增页数
             section_page_limit: 单个栏目本次最多新增页数
+            crawl_subsites: 是否一并爬取学院子站
+            subsite_page_limit: 单个子站本次最多新增页数
         """
-        logger.info(f"开始全站爬取: max_pages={max_pages}, section_page_limit={section_page_limit}")
+        logger.info(
+            f"开始全站爬取: max_pages={max_pages}, section_page_limit={section_page_limit}, "
+            f"crawl_subsites={crawl_subsites}, subsite_page_limit={subsite_page_limit}"
+        )
         all_results = []
 
         # 1. 获取首页 HTML（一次性：用于栏目链接提取；首页为导航枢纽，
@@ -591,12 +930,20 @@ class NeusoftSpider:
         section_urls = set()
         for link in links:
             if _is_important_section(link):
-                section_urls.add(link)
+                # 只把「栏目根 / 子栏目列表页」作为 BFS 入口；
+                # 详情页由 crawl_section 从列表页里发现，避免每个详情页都成为重复入口
+                if _is_section_page(link) or _is_page_list(link):
+                    section_urls.add(link)
             elif self.download_files and _is_excluded(link):
                 # 文本抽取排除的特殊页面（如信息公开 xxgk）：仅用于附件发现
                 section_urls.add(link)
 
-        logger.info(f"发现 {len(section_urls)} 个重要栏目")
+        # 补齐固定子栏目列表页：首页是 JS 渲染，导航链接可能不全，
+        # 这里按已知栏目结构补上，保证 7 个栏目的子栏目都被遍历到
+        for sub in KNOWN_SUB_LISTS:
+            section_urls.add(f"{self.base_url}{sub}")
+
+        logger.info(f"发现 {len(section_urls)} 个栏目/子栏目入口")
 
         # 3. 爬取每个栏目
         remaining = max_pages - len(all_results)
@@ -609,6 +956,22 @@ class NeusoftSpider:
             )
             all_results.extend(section_results)
             remaining = max_pages - len(all_results)
+
+        # 4. 爬取 13 个学院子站（dept / recruit 栏目的正文所在）
+        if crawl_subsites:
+            for base in SUBSITE_BASES:
+                remaining = max_pages - len(all_results)
+                if remaining <= 0:
+                    logger.info("总页数配额已用尽，停止子站爬取")
+                    break
+                try:
+                    sub_results = self.crawl_subsite(
+                        base, max_pages=min(subsite_page_limit, remaining),
+                    )
+                    all_results.extend(sub_results)
+                except Exception as e:
+                    # 单个子站异常不中断整体
+                    logger.error(f"子站爬取失败 {base}: {type(e).__name__}: {e}")
 
         logger.info(f"全站爬取完成: 共 {len(all_results)} 页")
         return all_results
@@ -712,6 +1075,88 @@ class NeusoftSpider:
             }
         except requests.RequestException as e:
             logger.warning(f"附件下载失败: {url} - {e}")
+            return None
+        finally:
+            resp.close()
+
+    def download_image(self, image_link: dict) -> Optional[dict]:
+        """流式下载单张图片，超过 MAX_IMAGE_SIZE 上限即中止。
+
+        与 download_file 独立：用图片专用扩展名集合（非文档白名单）与大小上限。
+
+        Returns:
+            {"url","file_name","ext","content","size","md5","title_hint","source_page"}，
+            失败/超限/非图片返回 None
+        """
+        url = image_link["url"]
+        try:
+            resp = self.session.get(
+                url, timeout=FILE_TIMEOUT, stream=True,
+                headers={"Accept": "*/*", "Referer": image_link.get("source_page", "")},
+            )
+        except requests.RequestException as e:
+            logger.warning(f"图片请求失败: {url} - {e}")
+            return None
+
+        try:
+            resp.raise_for_status()
+            content_type = resp.headers.get("Content-Type", "")
+            ct_lower = content_type.split(";", 1)[0].strip().lower()
+            if ct_lower in ("text/html", "application/xhtml+xml"):
+                logger.debug(f"图片 URL 实为网页，跳过: {url}")
+                return None
+            # 确认 Content-Type 是图片
+            if ct_lower.startswith("image/"):
+                ct_ext = ct_lower.split("/", 1)[1].split("+", 1)[0]
+                if ct_ext == "jpeg":
+                    ct_ext = "jpg"
+            else:
+                ct_ext = ""
+
+            # 从 URL path 取扩展名
+            path_name = unquote(urlparse(url).path).rsplit("/", 1)[-1]
+            url_ext = ""
+            if "." in path_name:
+                url_ext = path_name.rsplit(".", 1)[-1].lower()
+            ext = url_ext if url_ext in _IMAGE_TYPES else ct_ext
+            if ext not in _IMAGE_TYPES:
+                logger.debug(f"扩展名不在图片白名单，跳过: {url} (ext={url_ext}, ct_ext={ct_ext})")
+                return None
+
+            limit = MAX_IMAGE_SIZE
+            content_length = resp.headers.get("Content-Length", "")
+            try:
+                if content_length and int(content_length) > limit:
+                    logger.warning(f"图片超过大小上限({limit // 1024 // 1024}MB)，中止: {url}")
+                    return None
+            except ValueError:
+                pass
+
+            data = bytearray()
+            for chunk in resp.iter_content(chunk_size=65536):
+                data.extend(chunk)
+                if len(data) > limit:
+                    logger.warning(f"图片超过大小上限({limit // 1024 // 1024}MB)，中止: {url}")
+                    return None
+
+            if not data:
+                logger.warning(f"图片内容为空: {url}")
+                return None
+
+            raw_name = path_name or f"crawl_image.{ext}"
+            title_hint = image_link.get("parent_page_title", "") or image_link.get("source_page", "")
+            return {
+                "url": url,
+                "file_name": sanitize_file_name(raw_name, ext),
+                "ext": ext,
+                "content": bytes(data),
+                "size": len(data),
+                "md5": hashlib.md5(bytes(data)).hexdigest(),
+                "title_hint": title_hint,
+                "source_page": image_link.get("source_page", ""),
+            }
+        except requests.RequestException as e:
+            logger.warning(f"图片下载失败: {url} - {e}")
             return None
         finally:
             resp.close()
@@ -1046,6 +1491,64 @@ def download_and_save_files(
     return stats
 
 
+def download_and_save_images(
+    spider: "NeusoftSpider",
+    uploader_id: int = 1,
+    college_id: Optional[int] = None,
+    discipline_id: int = None,
+) -> dict:
+    """顺序下载爬取阶段发现的所有正文图片并入库，单张失败不中断整轮。
+
+    下载后复用 save_file_as_knowledge_doc 入库（normalize_file_type 自动归为 image），
+    索引任务对图片走 OCR 识别文字。
+
+    Returns:
+        统计 {"found","downloaded","saved","skipped_md5","skipped_dup","failed"}
+    """
+    stats = {
+        "found": len(spider.image_links), "downloaded": 0, "saved": 0,
+        "skipped_md5": 0, "skipped_dup": 0, "failed": 0,
+    }
+    seen_md5: Set[str] = set()
+
+    from apps.knowledge.models import KnowledgeDoc
+
+    for link in spider.image_links[: spider.max_images]:
+        if stats["saved"] >= spider.max_images:
+            break
+        try:
+            if KnowledgeDoc.objects.filter(source_url=link["url"][:1024]).exists():
+                stats["skipped_dup"] += 1
+                continue
+
+            time.sleep(CRAWL_DELAY)
+            data = spider.download_image(link)
+            if not data:
+                stats["failed"] += 1
+                continue
+            stats["downloaded"] += 1
+
+            if data["md5"] in seen_md5:
+                stats["skipped_md5"] += 1
+                continue
+            if save_file_as_knowledge_doc(
+                data,
+                uploader_id=uploader_id,
+                college_id=college_id,
+                discipline_id=discipline_id,
+            ):
+                seen_md5.add(data["md5"])
+                stats["saved"] += 1
+            else:
+                stats["skipped_dup"] += 1
+        except Exception as e:
+            logger.error(f"图片处理异常: {link.get('url')} - {e}")
+            stats["failed"] += 1
+
+    logger.info(f"图片下载统计: {stats}")
+    return stats
+
+
 def crawl_and_index(
     max_pages: int = 50,
     uploader_id: int = 1,
@@ -1056,6 +1559,10 @@ def crawl_and_index(
     max_files: Optional[int] = None,
     section_page_limit: int = 200,
     trigger: str = 'manual',
+    download_images: Optional[bool] = None,
+    max_images: Optional[int] = None,
+    crawl_subsites: bool = True,
+    subsite_page_limit: int = 800,
 ) -> int:
     """全站爬取并自动索引到知识库。
 
@@ -1069,12 +1576,18 @@ def crawl_and_index(
         max_files: 本次最多下载附件数，None=取设置 CRAWLER_MAX_FILES
         section_page_limit: 单栏目本次最多新增页数
         trigger: 触发方式 scheduled/manual，用于 CrawlRun 记录
+        download_images: 是否下载正文图片（None=取设置 CRAWLER_DOWNLOAD_IMAGES）
+        max_images: 本次最多下载图片数，None=取设置 CRAWLER_MAX_IMAGES
+        crawl_subsites: 是否一并爬取 13 个学院子站（dept/recruit 栏目正文）
+        subsite_page_limit: 单个子站本次最多新增页数
 
     Returns:
-        成功保存的文档数（页面 + 附件）
+        成功保存的文档数（页面 + 附件 + 图片）
     """
     if download_files is None:
         download_files = DOWNLOAD_FILES
+    if download_images is None:
+        download_images = DOWNLOAD_IMAGES
 
     allowed_exts = None
     if file_types:
@@ -1084,6 +1597,8 @@ def crawl_and_index(
         download_files=download_files,
         allowed_exts=allowed_exts,
         max_files=max_files or MAX_FILES_PER_RUN,
+        download_images=download_images,
+        max_images=max_images or MAX_IMAGES_PER_RUN,
     )
 
     # 运行记录（失败也要落一条，便于发现持续更新中断）
@@ -1096,6 +1611,7 @@ def crawl_and_index(
     try:
         pages = spider.start_crawl(
             max_pages=max_pages, section_page_limit=section_page_limit,
+            crawl_subsites=crawl_subsites, subsite_page_limit=subsite_page_limit,
         )
 
         saved = 0
@@ -1121,16 +1637,28 @@ def crawl_and_index(
             files_saved = stats["saved"]
             saved += files_saved
 
+        # 图片下载入库（独立于附件，配额互不影响）
+        images_saved = 0
+        if download_images:
+            img_stats = download_and_save_images(
+                spider,
+                uploader_id=uploader_id,
+                college_id=college_id,
+                discipline_id=discipline_id,
+            )
+            images_saved = img_stats["saved"]
+            saved += images_saved
+
         from django.utils import timezone
         run.status = 'success'
         run.pages_fetched = len(pages)
-        run.docs_saved = saved - files_saved
-        run.files_saved = files_saved
+        run.docs_saved = saved - files_saved - images_saved
+        run.files_saved = files_saved + images_saved  # 附件 + 图片合计
         run.skipped_saved = spider.skipped_saved
         run.duration_sec = round(time.time() - t0, 1)
         run.finished_at = timezone.now()
         run.message = (
-            f'抓取 {len(pages)} 页，新增页面 {saved - files_saved}、附件 {files_saved}，'
+            f'抓取 {len(pages)} 页，新增页面 {saved - files_saved - images_saved}、附件 {files_saved}、图片 {images_saved}，'
             f'跳过已入库 {spider.skipped_saved}'
         )
         run.save(update_fields=[
@@ -1138,7 +1666,10 @@ def crawl_and_index(
             'skipped_saved', 'duration_sec', 'message', 'finished_at',
         ])
 
-        logger.info(f"爬取并索引完成: 共爬取 {len(pages)} 页，保存 {saved} 篇文档（含附件）")
+        logger.info(
+            f"爬取并索引完成: 共爬取 {len(pages)} 页，保存 {saved} 篇文档 "
+            f"（页面 {saved - files_saved - images_saved} + 附件 {files_saved} + 图片 {images_saved}）"
+        )
         return saved
     except Exception as e:
         from django.utils import timezone

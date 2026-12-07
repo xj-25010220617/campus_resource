@@ -71,7 +71,7 @@ def _embedding_rate_limit(batch_size: int):
         return
 
 
-@shared_task(bind=True, max_retries=2, default_retry_delay=30, ignore_result=True, queue='parse')
+@shared_task(bind=True, max_retries=2, default_retry_delay=30, ignore_result=True, queue='llm_background')
 def extract_freshness_task(self, doc_id: int):
     """异步提取文档发布日期。
 
@@ -94,7 +94,7 @@ def extract_freshness_task(self, doc_id: int):
         raise self.retry(exc=e)
 
 
-@shared_task(bind=True, max_retries=1, default_retry_delay=60, ignore_result=True, queue='sys')
+@shared_task(bind=True, max_retries=1, default_retry_delay=60, ignore_result=True, queue='llm_background')
 def auto_link_relations_task(self, doc_id: int):
     """上传完成后异步执行 AI 自动关联：分析文档并自动创建与相关文档的有向关联边（文件网）。
 
@@ -126,7 +126,7 @@ def auto_link_relations_task(self, doc_id: int):
         raise self.retry(exc=e)
 
 
-@shared_task(bind=True, max_retries=1, default_retry_delay=120, ignore_result=True, queue='sys')
+@shared_task(bind=True, max_retries=1, default_retry_delay=120, ignore_result=True, queue='llm_background')
 def detect_version_task(self, doc_id: int):
     """索引完成后异步识别"疑似新旧版本"，命中只生成待上传者确认的候选。
 
@@ -252,6 +252,18 @@ def index_document_task(self, doc_id: int):
     task_request = getattr(self, 'request', None)
     retries = getattr(task_request, 'retries', 0)
     max_retries = getattr(self, 'max_retries', 2) if self is not None else 0
+
+    # 图片类文档不做 OCR 解析：图片保留原图用于展示，文本检索以网页/文档为主。
+    # 无论当前状态如何都直接返回，避免 OCR 占用 parse 队列拖慢文本索引。
+    if doc.file_type == 'image':
+        if doc.status != 'indexed' or doc.chunk_count:
+            KnowledgeDoc.objects.filter(id=doc_id).update(
+                status='indexed', chunk_count=0,
+                index_error='图片文档跳过 OCR 解析（保留原图用于展示）',
+                indexed_at=timezone.now(),
+            )
+            logger.info(f'跳过图片 OCR: doc_id={doc_id}')
+        return None
 
     try:
         # 1. 解析：提取文本
