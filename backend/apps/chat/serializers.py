@@ -34,6 +34,10 @@ class AskSerializer(serializers.Serializer):
     """AI 问答请求参数"""
     conversation_id = serializers.IntegerField(required=False, allow_null=True, help_text='会话ID（不传则新建）')
     question = serializers.CharField(max_length=2000, help_text='用户提问')
+    session_token = serializers.CharField(
+        required=False, allow_blank=True,
+        help_text='匿名会话访问凭证（匿名用户复用已有会话时必须携带；由创建会话接口返回）',
+    )
     doc_ids = serializers.ListField(
         child=serializers.IntegerField(min_value=1), required=False,
         help_text='@引用的文档ID列表（限定只基于这些文档回答）',

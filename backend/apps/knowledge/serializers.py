@@ -64,31 +64,45 @@ class KnowledgeDocSerializer(serializers.ModelSerializer):
             'folder', 'superseded_by', 'superseded_at',
         ]
 
-    def get_download_url(self, obj) -> str:
-        """带原始文件名的签名下载 URL（附件下载）。
-
-        私密文档不返回下载链接：仅上传者本人与超管可下载（公开文档不限）。
-        """
-        if not obj.oss_key or not self._can_download(obj):
-            return ''
-        return oss_client.get_download_url(
-            obj.oss_key, expires=604800, file_name=obj.file_name,
-        )
-
-    def _can_download(self, obj) -> bool:
-        if obj.visibility == 'public':
-            return True
+    def _user_context(self):
         request = self.context.get('request')
         user = getattr(request, 'user', None)
         if user is None or not user.is_authenticated:
-            return False
-        return user.role == 'super_admin' or obj.uploader_id == user.id
+            return {}
+        return {
+            'user_id': user.id,
+            'role': getattr(user, 'role', 'user'),
+            'college_id': getattr(user, 'college_id', None),
+            'department_id': getattr(user, 'department_id', None),
+        }
 
-    def get_oss_url(self, obj) -> str:
-        """签名预览 URL（无 attachment，浏览器内联显示）"""
+    def get_download_url(self, obj) -> str:
+        """带原始文件名的签名下载 URL（附件下载）。
+
+        私密文档（visibility=private）仅上传者本人与 super_admin 可下载；
+        签名有效期缩短为 1 小时，防止链接被二次分享后脱离系统权限。
+        """
+        from utils.rag import can_access_document
         if not obj.oss_key:
             return ''
-        return oss_client.get_preview_url(obj.oss_key, expires=604800)
+        if not can_access_document(self._user_context(), obj, mode='download'):
+            return ''
+        return oss_client.get_download_url(
+            obj.oss_key, expires=3600, file_name=obj.file_name,
+        )
+
+    def get_oss_url(self, obj) -> str:
+        """签名预览 URL（无 attachment，浏览器内联显示）。
+
+        与下载完全同权限口径——私密文档不会因为走预览路径而泄露；
+        签名有效期同样缩短为 1 小时。
+        """
+        from utils.rag import can_access_document
+        if not obj.oss_key:
+            return ''
+        if not can_access_document(self._user_context(), obj, mode='preview'):
+            return ''
+        return oss_client.get_preview_url(obj.oss_key, expires=3600)
 
     def get_file_ext(self, obj) -> str:
         """真实扩展名（docx/pptx/jpg…）"""

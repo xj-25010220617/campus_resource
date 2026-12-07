@@ -1077,6 +1077,8 @@ class UploadSTSView(APIView):
 
     def post(self, request):
         """处理 STS 凭证签发请求"""
+        from django.core.cache import cache
+
         serializer = UploadSTSRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -1107,8 +1109,18 @@ class UploadSTSView(APIView):
             scope = 'college'
             owner_id = user.college_id or 0
         credentials = oss_client.get_sts_credentials(file_name, scope, owner_id)
+
+        # 记录 STS 签发时的 oss_key → user_id 归属，UploadCallback 必须核对
+        # 防止把已知他人的 OSS 对象注册成自己的文档
+        oss_key = credentials['oss_key']
+        cache.set(
+            f'sts_upload_{oss_key}',
+            {'user_id': user.id, 'md5': md5_hash, 'file_name': file_name},
+            timeout=1800,  # 30 分钟有效（STS 凭证本身也不会比这个长）
+        )
+
         return Response({
-            'oss_key': credentials['oss_key'],
+            'oss_key': oss_key,
             'upload_url': credentials['upload_url'],
             'sts_credentials': credentials.get('sts_credentials'),
             'dev_mode': credentials.get('dev_mode', False),
@@ -1147,12 +1159,26 @@ class UploadCallbackView(APIView):
 
     def post(self, request):
         """处理上传完成回调，创建文档记录"""
+        from django.core.cache import cache
+
         serializer = UploadCallbackSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
         # 校验 oss_key 格式合法性（防止路径穿越攻击）
         self._validate_oss_key(data['oss_key'])
+
+        # STS 归属校验：当前 oss_key 必须是本用户刚刚通过 STS 申请过的，
+        # 防止把已知他人的 OSS 对象注册成自己的文档
+        sts_info = cache.get(f'sts_upload_{data["oss_key"]}')
+        if not sts_info or sts_info.get('user_id') != request.user.id:
+            logger.warning(
+                'OSS 回调归属校验失败 oss_key=%s user_id=%s sts_info=%s',
+                data['oss_key'], request.user.id, sts_info,
+            )
+            raise ValidationError({'oss_key': '上传凭证已失效或无权注册该对象'})
+        # 消费掉，防止同一 oss_key 被重复注册
+        cache.delete(f'sts_upload_{data["oss_key"]}')
 
         # 校验分类关联数据合法性
         self._validate_classification(data)
@@ -1503,6 +1529,19 @@ class KnowledgeDocPreviewView(APIView):
             ),
             id=pk,
         )
+
+        # 私密文档二次硬限制：即使 _admin_scope_filter 放行（例如同超管本人），
+        # 也统一交由 can_access_document 判定，确保 RAG / 预览 / 下载权限口径一致
+        from utils.rag import can_access_document
+        user_ctx = {
+            'user_id': request.user.id,
+            'role': getattr(request.user, 'role', 'user'),
+            'college_id': getattr(request.user, 'college_id', None),
+            'department_id': getattr(request.user, 'department_id', None),
+        }
+        if not can_access_document(user_ctx, doc, mode='preview'):
+            raise PermissionDenied('无权预览该私密文档')
+
         ft = doc.file_type.lower() if doc.file_type else 'other'
 
         # 纯文本：返回原文（从 OSS 拉取）
@@ -2325,17 +2364,18 @@ def _decode_image_base64(image_str: str) -> Optional[bytes]:
 
 
 def _ai_classify(title: str = '', content: str = '', image_bytes: Optional[bytes] = None) -> Optional[dict]:
-    """调用 LLM（文本或视觉）智能分析文档，返回 title/description/keywords/visibility。
+    """调用 LLM（视觉或文本）智能分析文档，返回 title/description/keywords/visibility。
 
     供 AIClassifyView、FileUploadView、TextUploadView、BatchUploadView 复用。
-    - 传入 image_bytes（图片二进制）时走视觉模型 qwen-vl-plus，根据图片内容生成；
-    - 否则走文本模型 qwen-flash，根据标题/文本内容生成。
+    - 传入 image_bytes 且 VISION_PROVIDER 配置了可用视觉模型时走视觉分支；
+    - 未启用视觉（如学校文本模型无视觉能力）或视觉失败时，先本地 OCR 识别图中文字，
+      再交给文本模型分类；OCR 也无文字（纯照片）时按文件名保守降级。
     视觉识别失败时回退文本分类；仍失败返回 None，调用方自行降级处理。
 
     Args:
         title: 文档标题（可为空字符串）
         content: 文本内容片段（可为空字符串）
-        image_bytes: 图片二进制（可为 None，有值即优先走视觉分支）
+        image_bytes: 图片二进制（可为 None；有值时优先视觉，未启用视觉则走 OCR + 文本）
 
     Returns:
         成功: {'title': str, 'description': str, 'keywords': list[str],
@@ -2363,9 +2403,13 @@ def _ai_classify(title: str = '', content: str = '', image_bytes: Optional[bytes
             return None
 
     result = None
+    has_image = image_bytes is not None
+    image_ocr_text = ''
 
-    # 1) 视觉分支：有图时优先读图内容
-    if image_bytes is not None:
+    # 1) 视觉分支：仅在 VISION_PROVIDER 配置了可用视觉模型时调用。
+    #    学校文本模型没有视觉能力时默认 off，避免每次图片上传都打一次必然失败的请求。
+    from utils.llm import llm_client
+    if has_image and llm_client.vision_available():
         vision_prompt = (
             f"你是校园知识库智能助手。这是一张上传到校园知识库的图片，请直接观察图片画面内容，完成以下任务：\n"
             f"1. 根据图片内容生成一个简洁的标题（20字以内）\n"
@@ -2378,7 +2422,7 @@ def _ai_classify(title: str = '', content: str = '', image_bytes: Optional[bytes
             f"{json_schema}"
         )
         try:
-            from utils.llm import image_bytes_to_data_url, llm_client
+            from utils.llm import image_bytes_to_data_url
             data_url = image_bytes_to_data_url(image_bytes)
             if data_url:
                 raw = llm_client.chat_vision(vision_prompt, [data_url], temperature=0.0, max_tokens=500)
@@ -2387,23 +2431,58 @@ def _ai_classify(title: str = '', content: str = '', image_bytes: Optional[bytes
             logger.error(f'视觉 LLM 分析失败: {e}')
         if result is None:
             logger.warning('视觉分析失败或返回非 JSON，回退文本分类')
+    elif has_image:
+        logger.info('视觉未启用，图片改用本地 OCR + 文本模型分类')
 
-    # 2) 文本分支：无图，或视觉失败/解析失败后的兜底
-    if result is None:
-        text_prompt = (
-            f"你是校园知识库智能助手。请根据文档信息完成以下任务：\n"
-            f"1. 根据文档内容生成一个简洁的推荐标题（20字以内），不要直接照抄原文件名\n"
-            f"2. 如果内容非空，生成一段100-200字的文档描述\n"
-            f"3. 提取最多5个关键词\n"
-            f"4. 推荐可见性（visibility）：\n"
-            f"   - public: 公开（一般文档、教学资料等）\n"
-            f"   - private: 私密（涉及人事、财务、敏感信息等）\n\n"
-            f"原文件名（仅供参考，生成推荐标题请基于内容而非照抄文件名）：{title or '（未提供）'}\n"
-            f"文档内容：{content[:2000] or '（未提供）'}\n\n"
-            f"{json_schema}"
-        )
+    # 1.5 图片本地 OCR：视觉不可用时先识别图中文字，作为文本分类依据。
+    #     截图、扫描件、带文字的公告图能获得准确描述；纯照片识别不出文字则保守降级。
+    if has_image and result is None and not (content or '').strip():
         try:
-            from utils.llm import llm_client
+            from .extractor import _ocr_image_detailed
+            ocr_text, ocr_error = _ocr_image_detailed(image_bytes)
+            if ocr_error:
+                logger.warning(f'图片 OCR 不可用，改走保守降级: {ocr_error}')
+            image_ocr_text = (ocr_text or '').strip()
+            # 一两个字符通常是噪点，不足以支撑分类
+            if len(image_ocr_text) < 4:
+                image_ocr_text = ''
+        except Exception as e:
+            logger.warning(f'图片 OCR 失败，改走保守降级: {e}')
+
+    # 2) 文本分支：无图、视觉失败，或 OCR 后的兜底
+    if result is None:
+        effective_content = (content or '').strip() or image_ocr_text
+        if has_image and not effective_content:
+            # 纯照片：OCR 没有可用文字，只依据文件名做保守推断，禁止臆测画面
+            text_prompt = (
+                f"你是校园知识库智能助手。这是一张上传的图片，但本地 OCR 未识别出可用文字"
+                f"（可能是照片、插图或纯图形）。请完成以下任务：\n"
+                f"1. 根据文件名推断一个简洁的标题（20字以内），不要编造画面细节\n"
+                f"2. 生成一段简短描述，明确说明这是图片资料、具体内容以原图为准\n"
+                f"3. 提取最多5个与文件名相关的关键词\n"
+                f"4. 推荐可见性（visibility）：public（一般资料）或 private（敏感信息）\n\n"
+                f"原文件名（仅供参考）：{title or '（未提供）'}\n\n"
+                f"{json_schema}"
+            )
+        else:
+            content_label = (
+                '以下是从图片中 OCR 识别出的文字'
+                if (has_image and image_ocr_text and not (content or '').strip())
+                else '文档内容'
+            )
+            text_prompt = (
+                f"你是校园知识库智能助手。请根据文档信息完成以下任务：\n"
+                f"1. 根据文档内容生成一个简洁的推荐标题（20字以内），不要直接照抄原文件名\n"
+                f"2. 如果内容非空，生成一段100-200字的文档描述\n"
+                f"3. 提取最多5个关键词\n"
+                f"4. 推荐可见性（visibility）：\n"
+                f"   - public: 公开（一般文档、教学资料等）\n"
+                f"   - private: 私密（涉及人事、财务、敏感信息等）\n\n"
+                f"原文件名（仅供参考，生成推荐标题请基于内容而非照抄文件名）：{title or '（未提供）'}\n"
+                f"{content_label}：{effective_content[:2000] or '（未提供）'}\n\n"
+                f"{json_schema}"
+            )
+        try:
             raw = llm_client.chat(
                 messages=[{'role': 'user', 'content': text_prompt}],
                 temperature=0.0, max_tokens=500,

@@ -35,7 +35,7 @@ from .review import (
     ensure_reviewable_scope,
     initial_review_status,
 )
-from .serializers import ALLOWED_FILE_TYPES, normalize_file_type
+from .serializers import ALLOWED_FILE_TYPES, FILE_SIZE_LIMITS, normalize_file_type
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +124,16 @@ class ChunkUploadInitView(APIView):
         if ext not in ALLOWED_FILE_TYPES:
             raise ValidationError(
                 {'file': f'不支持的文件类型 ".{ext}"，支持的类型：{", ".join(sorted(ALLOWED_FILE_TYPES))}'}
+            )
+
+        # 文件大小上限校验（复用普通上传的 FILE_SIZE_LIMITS 配置）
+        # 对 file_size=0 做 fail-closed 拒绝，防止前端故意漏传或伪造
+        if file_size <= 0:
+            raise ValidationError({'file_size': '文件大小必须大于 0'})
+        max_size = FILE_SIZE_LIMITS.get(ext, FILE_SIZE_LIMITS.get('default', 500 * 1024 * 1024))
+        if file_size > max_size:
+            raise ValidationError(
+                {'file_size': f'文件超过上限 {max_size // (1024 * 1024)}MB'}
             )
 
         if not oss_client.bucket:

@@ -54,19 +54,58 @@ def _pop_dingtalk_state(state: str) -> dict:
     return {'status': 'pending'}
 
 
+DINGTALK_LOGIN_STATE_KEY = 'dd_login_state_{state}'
+DINGTALK_LOGIN_STATE_TTL = 300  # OAuth state 有效期 5 分钟
+
+
+def _register_dingtalk_oauth_state(state: str) -> None:
+    """为钉钉扫码登录的 OAuth state 生成签名并存 cache，回调时校验。
+
+    防止登录 CSRF / 会话置换：攻击者无法构造合法 state 值。
+    """
+    import hmac
+    state_sign = hmac.new(state.encode(), digestmod='sha256').hexdigest()[:16]
+    cache.set(
+        DINGTALK_LOGIN_STATE_KEY.format(state=state),
+        state_sign,
+        timeout=DINGTALK_LOGIN_STATE_TTL,
+    )
+
+
+def _verify_dingtalk_oauth_state(state: str, submitted_sign: str | None) -> bool:
+    """校验钉钉 OAuth state 的签名；同时要求该 state 确实是我方生成的。"""
+    import hmac
+    if not state:
+        return False
+    expected = cache.get(DINGTALK_LOGIN_STATE_KEY.format(state=state))
+    if not expected:
+        return False
+    cache.delete(DINGTALK_LOGIN_STATE_KEY.format(state=state))
+    if not submitted_sign:
+        return False
+    return hmac.compare_digest(expected, submitted_sign)
+
+
 class LoggedTokenObtainPairView(TokenObtainPairView):
     """
-    JWT 登录接口（带审计日志埋点）
+    JWT 登录接口（带审计日志埋点 + 限流）
 
     POST /api/auth/login/
     功能：账号密码登录，签发 access / refresh；同步写入 admin_login_log
           （成功：login_type=jwt / success=true / user=当前用户；
            失败：login_type=jwt / success=false / fail_reason=异常描述）
+          同时按 scope='login' 限流（默认每 IP 10 次/分钟），防暴力破解
     参数：
         - username (string, required): 登录用户名
         - password (string, required): 密码
     返回：{"access": "...", "refresh": "..."}
     """
+
+    def get_throttles(self):
+        from rest_framework.throttling import ScopedRateThrottle
+        class LoginThrottle(ScopedRateThrottle):
+            scope = 'login'
+        return [LoginThrottle()]
 
     def post(self, request, *args, **kwargs):
         try:
@@ -221,8 +260,20 @@ class ChangePasswordView(APIView):
         serializer.is_valid(raise_exception=True)
         request.user.set_password(serializer.validated_data['new_password'])
         request.user.save()
-        logger.info(f'用户 {request.user.username} 修改了密码')
-        return Response({'detail': '密码修改成功'}, status=status.HTTP_200_OK)
+        logger.info('用户 %s 修改了密码，强制登出', request.user.username)
+        # 密码变更后，已签发的 access token 最长还有 2 小时有效（
+        # 见 SIMPLE_JWT.ACCESS_TOKEN_LIFETIME）。后端目前未实现 per-user
+        # token 撤销（需引入 User.jwt_version + 自定义认证类），此处返回
+        # force_logout 提示前端强制跳转登录页，用户体验上等同于立即失效。
+        # TODO（P1）: 为 User 加 jwt_version 字段，在 JWT payload 携带并
+        # 在认证层校验，实现改密/禁用账号后所有已签发 Token 立即失效。
+        return Response(
+            {
+                'detail': '密码修改成功，请重新登录',
+                'force_logout': True,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 def _sso_mock_enabled() -> bool:
@@ -463,17 +514,27 @@ class LogoutView(APIView):
     返回：{"detail": "已登出"}
     注意：客户端需同时丢弃本地 access token
     """
-    permission_classes = [permissions.AllowAny]
+    permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        """注销 — 将 refresh token 加入黑名单。
+
+        如果客户端没带 refresh token（例如 access 已过期），仅返回登出成功，
+        下次 refresh 会因已在黑名单被拒（如果黑名单应用已启用）。
+        """
         refresh_token = request.data.get('refresh')
         if refresh_token:
             try:
                 token = RefreshToken(refresh_token)
                 token.blacklist()
-                logger.info('Token 已加入黑名单')
-            except Exception:
-                logger.warning('Token 黑名单失败（可能未启用 blacklist app）')
+                logger.info('用户 %s 的 refresh token 已注销', request.user.username)
+            except Exception as exc:
+                # 黑名单应用未迁移时给出明确报错；带 traceback 便于排障
+                logger.error('Token 黑名单失败: %s', exc, exc_info=True)
+                return Response(
+                    {'detail': f'注销失败：{exc}'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         return Response({'detail': '已登出'}, status=status.HTTP_200_OK)
 
 
@@ -515,9 +576,14 @@ class DingtalkQrView(APIView):
             )
 
         import uuid
+        import hmac
         from urllib.parse import quote
 
         state = uuid.uuid4().hex
+        # 为 state 生成签名并存 cache，回调时校验（防止登录 CSRF）
+        state_sign = hmac.new(state.encode(), digestmod='sha256').hexdigest()[:16]
+        _register_dingtalk_oauth_state(state)
+
         auth_url = (
             'https://login.dingtalk.com/oauth2/auth'
             f'?redirect_uri={quote(redirect_uri, safe="")}'
@@ -529,7 +595,9 @@ class DingtalkQrView(APIView):
         )
         return Response({
             'auth_url': auth_url,
-            'usage': '前端将此 URL 生成二维码，用户用钉钉扫码后在钉钉内确认登录',
+            'state': state,
+            'state_sign': state_sign,
+            'usage': '前端将 auth_url 生成二维码，用户用钉钉扫码后在钉钉内确认登录；回调时需把 state + state_sign 原样传回',
         })
 
 
@@ -538,15 +606,32 @@ class DingtalkCallbackView(APIView):
     钉钉扫码登录 — 回调
 
     POST /api/auth/dingtalk/callback/
-    功能：接收前端传来的 authCode，调用钉钉 API 换取用户信息，签发 JWT
+    功能：接收前端传来的 authCode + state + state_sign，先校验 state
+          签名（防登录 CSRF），再调用钉钉 API 换取用户信息，检查
+          是否在学校准入白名单内，最后签发 JWT
     参数：
         - authCode (string, required): 钉钉扫码后回调的授权码
+        - state (string, required): 我方 OAuth state
+        - state_sign (string, required): state 签名
     返回：{"access": "...", "refresh": "...", "user": {...}}
     """
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
         auth_code = request.data.get('authCode') or request.data.get('code')
+        state = request.data.get('state') or request.query_params.get('state')
+        state_sign = request.data.get('state_sign')
+
+        # 1) 校验 state 签名（防登录 CSRF / 会话置换）
+        if not _verify_dingtalk_oauth_state(state, state_sign):
+            write_login_log(
+                request, login_type='sso', success=False,
+                fail_reason='state 校验失败（登录请求不合法或已过期）',
+            )
+            return Response(
+                {'detail': '登录请求不合法或已过期', 'code': ErrorCode.VALIDATION_ERROR.value},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         if not auth_code:
             write_login_log(
@@ -560,7 +645,7 @@ class DingtalkCallbackView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # 调用钉钉 API 换取用户信息
+        # 2) 调用钉钉 API 换取用户信息
         user_info = self._get_dingtalk_user(auth_code)
         if not user_info:
             write_login_log(
@@ -574,7 +659,19 @@ class DingtalkCallbackView(APIView):
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        # 查找或创建本地用户
+        # 3) 准入白名单校验 — 不在校准内的钉钉身份一律拒绝
+        if not self._is_user_in_whitelist(user_info):
+            write_login_log(
+                request, login_type='sso', success=False,
+                fail_reason='当前钉钉账号不在学校准入范围内',
+            )
+            return Response(
+                {'detail': '当前钉钉账号不在学校准入范围内，请使用学校官方统一身份认证登录',
+                 'code': ErrorCode.NOT_ALLOWED.value},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        # 4) 查找或创建本地用户
         user, created = self._get_or_create_user(user_info)
 
         refresh = RefreshToken.for_user(user)
@@ -597,6 +694,43 @@ class DingtalkCallbackView(APIView):
             'user': UserSerializer(user).data,
             'created': created,
         }, status=status.HTTP_200_OK)
+
+    def _is_user_in_whitelist(self, user_info: dict) -> bool:
+        """钉钉准入白名单校验。
+
+        支持三种维度（可任意组合），未配置时默认放行以兼容现有部署：
+        - DINGTALK_ALLOWED_EMAIL_DOMAINS：邮箱域名白名单，如 ["nsu.edu.cn"]
+        - DINGTALK_ALLOWED_UNION_IDS：unionId 白名单，逗号分隔
+        - DINGTALK_ALLOWED_DEPT_IDS：钉钉部门 ID 白名单
+
+        任一命中即准入；全部未配置则视为"未启用白名单"，直接放行。
+        """
+        email = (user_info.get('email') or '').lower()
+        union_id = user_info.get('unionId') or user_info.get('union_id') or ''
+        dept_ids = user_info.get('deptIds') or user_info.get('department_ids') or []
+
+        allowed_domains = getattr(settings, 'DINGTALK_ALLOWED_EMAIL_DOMAINS', [])
+        if isinstance(allowed_domains, str):
+            allowed_domains = [d.strip() for d in allowed_domains.split(',') if d.strip()]
+
+        allowed_union_ids = getattr(settings, 'DINGTALK_ALLOWED_UNION_IDS', '') or ''
+        allowed_union_ids = [u.strip() for u in allowed_union_ids.split(',') if u.strip()]
+
+        allowed_dept_ids = getattr(settings, 'DINGTALK_ALLOWED_DEPT_IDS', '') or ''
+        allowed_dept_ids = {d.strip() for d in allowed_dept_ids.split(',') if d.strip()}
+
+        configured = bool(allowed_domains or allowed_union_ids or allowed_dept_ids)
+        if not configured:
+            return True  # 兼容现有部署，未配置白名单时不强制拦截
+
+        if allowed_domains and email.split('@')[-1] in {d.lower() for d in allowed_domains}:
+            return True
+        if allowed_union_ids and union_id in allowed_union_ids:
+            return True
+        if allowed_dept_ids and any(str(d) in allowed_dept_ids for d in dept_ids):
+            return True
+
+        return False
 
     def _get_dingtalk_user(self, auth_code):
         """调用钉钉 OpenAPI 换取用户信息"""
