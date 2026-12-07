@@ -1,6 +1,12 @@
+import hashlib
 import logging
+import secrets
+import string
+import threading
 import time
 
+from django.conf import settings
+from django.core.cache import cache
 from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -33,6 +39,100 @@ from .serializers import (
 
 
 logger = logging.getLogger(__name__)
+
+# ------------------------------------------------------------------
+# 匿名会话访问凭证（防止匿名用户通过枚举/猜测 conversation_id 串号）
+# ------------------------------------------------------------------
+ANON_CONV_TOKEN_KEY = 'anon_conv_token_{conv_id}'
+ANON_CONV_TOKEN_TTL = 60 * 60 * 24 * 7  # 匿名会话凭证有效期 7 天
+
+
+def _issue_anon_conv_token(conversation_id: int) -> str:
+    """为新建的匿名会话签发高熵访问凭证并存入缓存。
+
+    后续匿名用户使用此会话时必须同时携带 conversation_id 和 token，
+    二者不匹配或 token 过期都会被拒绝，杜绝 IDOR。
+    """
+    alphabet = string.ascii_letters + string.digits
+    token = ''.join(secrets.choice(alphabet) for _ in range(32))
+    cache.set(ANON_CONV_TOKEN_KEY.format(conv_id=conversation_id), token, ANON_CONV_TOKEN_TTL)
+    return token
+
+
+def _verify_anon_conv_token(conversation_id: int, token: str) -> bool:
+    """校验匿名会话凭证。返回 True 表示通过。"""
+    if not conversation_id or not token:
+        return False
+    expected = cache.get(ANON_CONV_TOKEN_KEY.format(conv_id=conversation_id))
+    if not expected:
+        return False
+    return secrets.compare_digest(expected, token)
+
+
+# ------------------------------------------------------------------
+# 单轮问答精确答案缓存 + 并发单飞
+# 学校端点并发有限，相同问题短时间内重复提问时只让一个请求真正调用 LLM，
+# 其余请求命中缓存或等待后复用，减少排队与首字延迟。
+# 只缓存最终答案文本，检索证据与引用仍按本次请求实时生成。
+# ------------------------------------------------------------------
+_answer_inflight = {}
+_answer_inflight_lock = threading.Lock()
+
+
+def _chunk_text(text: str, size: int = 24):
+    """把缓存答案切块回放为 token 事件，避免一次性大块导致前端卡顿。"""
+    for i in range(0, len(text), size):
+        yield text[i:i + size]
+
+
+def _build_answer_cache_key(question, user_context, scope_doc_ids, scope_tag_ids,
+                            result_doc_ids, strict_evidence):
+    """答案缓存 key：问题 + 角色/权限范围 + 引用范围 + 本次命中文件序列。
+
+    命中文件序列参与 key，保证缓存答案里的引用编号与本次检索结果一致。
+    """
+    raw = '|'.join([
+        question.strip(),
+        str(user_context.get('role') or ''),
+        str(user_context.get('college_id') or ''),
+        str(user_context.get('department_id') or ''),
+        ','.join(str(d) for d in sorted(scope_doc_ids or [])),
+        ','.join(str(t) for t in sorted(scope_tag_ids or [])),
+        ','.join(str(d) for d in result_doc_ids or []),
+        'strict' if strict_evidence else 'normal',
+    ])
+    return 'answer:v1:' + hashlib.md5(raw.encode('utf-8')).hexdigest()
+
+
+def _enter_answer_generation(cache_key):
+    """并发单飞：返回 (is_owner, event, cached_text)。
+
+    - 首个请求成为 owner，负责真正生成，结束时通过 _leave_answer_generation 唤醒等待者；
+    - 后到请求等待 owner 完成后读取缓存；等待超时则自行生成（不注册 owner）。
+    """
+    if not cache_key:
+        return True, None, None
+    with _answer_inflight_lock:
+        event = _answer_inflight.get(cache_key)
+        if event is None:
+            event = threading.Event()
+            _answer_inflight[cache_key] = event
+            return True, event, None
+
+    wait_timeout = float(getattr(settings, 'ANSWER_CACHE_WAIT_TIMEOUT', 90.0))
+    event.wait(timeout=wait_timeout)
+    from utils.cache_safe import safe_get
+    return False, None, safe_get(cache_key)
+
+
+def _leave_answer_generation(cache_key, event):
+    """释放单飞标记并唤醒等待者（owner 在 finally 中调用）。"""
+    if not cache_key or event is None:
+        return
+    with _answer_inflight_lock:
+        if _answer_inflight.get(cache_key) is event:
+            _answer_inflight.pop(cache_key, None)
+    event.set()
 
 
 # ------------------------------------------------------------------
@@ -242,6 +342,17 @@ class ConversationViewSet(ModelViewSet):
     def perform_create(self, serializer):
         serializer.save(user=self.request.user if self.request.user.is_authenticated else None)
 
+    def create(self, request, *args, **kwargs):
+        """新建会话。匿名用户会额外收到 session_token，后续使用该会话必须携带。"""
+        response = super().create(request, *args, **kwargs)
+        if response.status_code == status.HTTP_201_CREATED and request.user.is_anonymous:
+            conv_id = response.data.get('id')
+            if conv_id:
+                anon_token = _issue_anon_conv_token(conv_id)
+                response.data['session_token'] = anon_token
+                response.data['anon_session'] = True
+        return response
+
     def partial_update(self, request, *args, **kwargs):
         """
         PATCH /api/chat/conversations/{id}/
@@ -343,8 +454,15 @@ class MessageViewSet(ModelViewSet):
         freshness_date 为 null 时，前端可继续调
         POST /api/knowledge/docs/{doc_id}/extract-freshness/ 主动触发提取。
         """
-        # 权限检查（审核员已开放教研问答，与管理员同样可查看引用来源）
-        if request.user.role not in ('admin', 'college_admin', 'dept_admin', 'super_admin', 'reviewer'):
+        # 权限检查（审核员已开放教研问答，与管理员同样可查看引用来源；
+        # 证据严谨模式下教师账号也需要回看引用原文）
+        strict_evidence = rag.requires_evidence_answer(request.user.role)
+        if (
+            request.user.role not in (
+                'admin', 'college_admin', 'dept_admin', 'super_admin', 'reviewer',
+            )
+            and not strict_evidence
+        ):
             return Response(
                 {'detail': '仅管理员/审核员可查看引用来源'},
                 status=status.HTTP_403_FORBIDDEN
@@ -370,10 +488,24 @@ class MessageViewSet(ModelViewSet):
             snippet_map = {}
 
         # 查询 KnowledgeDoc（doc_id 即 KnowledgeDoc.id，不是 Resource.id）
-        queryset = KnowledgeDocListView._admin_scope_filter(
-            KnowledgeDoc.objects.filter(id__in=doc_ids, status='indexed'),
-            request.user,
-        )
+        if strict_evidence and request.user.role not in (
+            'admin', 'college_admin', 'dept_admin', 'super_admin',
+        ):
+            # 教师/普通用户走与检索一致的授权口径，保证能看到被引用的公开文档
+            user_context = {
+                'user_id': request.user.id,
+                'role': request.user.role,
+                'college_id': getattr(request.user, 'college_id', None),
+                'department_id': getattr(request.user, 'department_id', None),
+            }
+            queryset = rag.authorized_knowledge_docs(user_context).filter(
+                id__in=doc_ids, status='indexed',
+            )
+        else:
+            queryset = KnowledgeDocListView._admin_scope_filter(
+                KnowledgeDoc.objects.filter(id__in=doc_ids, status='indexed'),
+                request.user,
+            )
 
         # 用列表序列化器作为基础字段，再叠加 content_snippet / freshness_date
         base_data = KnowledgeDocListSerializer(queryset, many=True).data
@@ -476,6 +608,14 @@ class AskView(APIView):
     """
     permission_classes = [permissions.AllowAny]
 
+    def get_throttles(self):
+        """匿名和登录用户分别使用不同 scope 的限流。"""
+        from rest_framework.throttling import AnonRateThrottle
+        from .utils import AnonAskThrottle, UserAskThrottle
+        if self.request.user.is_anonymous:
+            return [AnonRateThrottle(), AnonAskThrottle()]
+        return [UserAskThrottle()]
+
     def post(self, request, *args, **kwargs):
         serializer = AskSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -496,6 +636,10 @@ class AskView(APIView):
         user = request.user if request.user.is_authenticated else None
         user_id = user.id if user else None
         user_role = user.role if user else 'user'
+        # 证据严谨模式：教师/领导等校内用户的回答必须有原文依据。
+        # 匿名用户不做拒答，但同样使用严格引用 Prompt。
+        strict_evidence = rag.requires_evidence_answer(user_role)
+        strict_refuse = strict_evidence and bool(user)
         user_context = {
             'user_id': user_id,
             'role': user_role,
@@ -561,11 +705,18 @@ class AskView(APIView):
             )
 
         # 1. 获取或新建会话（匿名用户只能查自己刚创建 user=null 的对话）
+        session_token = serializer.validated_data.get('session_token') or ''
         if conversation_id:
             if not user:
                 conversation = get_object_or_404(
                     Conversation, id=conversation_id, user__isnull=True,
                 )
+                # 匿名会话必须校验访问凭证，防止 IDOR
+                if not _verify_anon_conv_token(conversation_id, session_token.strip()):
+                    return Response(
+                        {'detail': '匿名会话访问凭证无效，请重新创建会话', 'code': ErrorCode.UNAUTHORIZED.value},
+                        status=status.HTTP_401_UNAUTHORIZED,
+                    )
             else:
                 conversation = get_object_or_404(
                     Conversation, id=conversation_id, user=user,
@@ -574,6 +725,9 @@ class AskView(APIView):
             conversation = Conversation.objects.create(
                 user=user, title=question[:50],
             )
+            # 匿名新建会话时向调用方签发一次性访问凭证
+            if not user:
+                _issue_anon_conv_token(conversation.id)
             logger.info('新建会话 id=%d user=%s', conversation.id, user.username if user else 'anonymous')
 
         # 2. 保存用户消息
@@ -732,12 +886,12 @@ class AskView(APIView):
                 refuse_text = '知识库暂无相关资料，无法给出可靠回答。'
         else:
             refuse_text = '知识库暂无相关资料，无法给出可靠回答。'
-        if not should_refuse and rag.is_strict_role(user_role):
+        if not should_refuse and (strict_refuse or rag.is_strict_role(user_role)):
             top_score = max((r.get('score', 0) for r in results), default=0.0)
             if not results or top_score < rag.active_admin_min_score():
                 should_refuse = True
                 logger.info(
-                    '管理员低置信拒答 role=%s top_score=%.3f results=%d q=%s',
+                    '证据严谨模式拒答 role=%s top_score=%.3f results=%d q=%s',
                     user_role, top_score, len(results), question[:50],
                 )
 
@@ -750,6 +904,7 @@ class AskView(APIView):
         low_confidence = bool(results) and top_score < rag.active_web_search_min_score()
         if (
             not should_refuse
+            and not strict_refuse  # 证据严谨模式：联网摘要不是可核验的原文，不作依据
             and doc_scope is None  # @/# 限定范围时不联网兜底，答案只来自引用文档
             and not rag._is_time_question(question)
             and (not results or low_confidence)
@@ -794,6 +949,27 @@ class AskView(APIView):
                 web_search_used, len(search_results) if web_search_used else 0,
                 len(pending_docs),
             )
+
+        # 3.2b-2 单轮答案缓存：相同问题 + 权限范围 + 命中文件在 TTL 内直接复用答案；
+        #        并发相同问题只放行一个请求真正调用 LLM，其余等待后读缓存。
+        answer_cache_key = None
+        cached_answer = None
+        if (
+            getattr(settings, 'ANSWER_CACHE_ENABLED', True)
+            and len(history) == 1          # 仅单轮：多轮上下文每轮不同
+            and not should_refuse
+            and results
+            and not web_search_used        # 联网结果时效性强，不进缓存
+            and not rag._is_time_question(question)
+        ):
+            from utils.cache_safe import safe_get
+            answer_cache_key = _build_answer_cache_key(
+                question, user_context, scope_doc_ids, scope_tag_ids,
+                [r.get('doc_id') for r in results if r.get('doc_id')],
+                strict_evidence,
+            )
+            cached_answer = safe_get(answer_cache_key)
+            tracing.trace_log('answer_cache', 'hit=%s', bool(cached_answer))
 
         # 3.2c 图片检索（用于回答内联展示相关图片）
         image_intent = rag._detect_image_intent(question)
@@ -872,13 +1048,16 @@ class AskView(APIView):
         messages = rag.build_rag_prompt(
             llm_question, results, history=history,
             max_chars=rag.ENUM_CONTEXT_MAX_CHARS if (enum_doc_title or tag_list_name) else rag.CONTEXT_MAX_CHARS,
+            strict_evidence=strict_evidence,
         )
 
         # 6. 创建 AI 消息占位（流结束后写入完整内容）
-        # 审核员已开放教研问答，引用详情与管理员一致
-        is_authorized = user_role in ('admin', 'super_admin', 'reviewer')
+        # 审核员已开放教研问答，引用详情与管理员一致；
+        # 证据严谨模式下教师（user 角色）同样需要看到原文片段以核对依据。
+        is_authorized = user_role in ('admin', 'super_admin', 'reviewer') or strict_refuse
         references_detail = build_references_events(
             results, user_role, user_id, user_context=user_context,
+            include_detail=strict_evidence,
         ).get('references_detail', [])
 
         assistant_msg = ChatMessage.objects.create(
@@ -889,9 +1068,11 @@ class AskView(APIView):
         # 7. SSE 流式响应
         def event_stream():
             """生成 SSE 事件流（finally 保证 query_log 回填；断连时把已收内容落库后结束）。"""
+            nonlocal cached_answer
             collected_tokens = []
             saved_len = 0
             first_token_ts = None  # 思考时长终点：首个 token 到达时刻
+            answer_event = None
 
             def _persist_partial():
                 """把当前已生成内容增量落库，避免客户端断连/切走后回答丢失。"""
@@ -909,15 +1090,29 @@ class AskView(APIView):
                     'trace_id': trace_id,
                 })
 
+                # 并发单飞：未命中缓存时抢占生成权，后到请求等待首个请求完成后复用缓存
+                if not should_refuse and answer_cache_key and not cached_answer:
+                    is_owner, answer_event, cached_answer = _enter_answer_generation(answer_cache_key)
+                    if cached_answer:
+                        tracing.trace_log('answer_cache', 'hit=waited')
+
                 # 流式生成（管理员低置信时拒绝生成，直接返回固定提示，不调用 LLM）
                 if should_refuse:
                     first_token_ts = time.time()
                     collected_tokens.append(refuse_text)
                     yield _format_sse('token', {'content': refuse_text})
+                elif cached_answer:
+                    # 缓存回放：按块输出，保持与流式一致的 token 事件
+                    first_token_ts = time.time()
+                    for token in _chunk_text(cached_answer):
+                        collected_tokens.append(token)
+                        yield _format_sse('token', {'content': token})
                 else:
                     # 穷举类问题名单可能很长，放宽输出上限防止答案尾部被 max_tokens 截断
+                    # 证据严谨模式下调低温度，压缩模型发挥空间，忠于原文
                     stream = llm_client.chat_stream(
                         messages,
+                        temperature=0.1 if strict_evidence else 0.3,
                         max_tokens=4096 if (enum_doc_title or tag_list_name) else 2048,
                     )
                     for token in stream:
@@ -932,6 +1127,36 @@ class AskView(APIView):
 
                 full_answer = ''.join(collected_tokens)
 
+                # 缓存生成结果（仅 owner 写入；核验提示在下面追加，不进缓存以便按本次结果重算）
+                if (answer_cache_key and not should_refuse and not cached_answer
+                        and full_answer.strip()):
+                    from utils.cache_safe import safe_set
+                    safe_set(
+                        answer_cache_key, full_answer,
+                        getattr(settings, 'ANSWER_CACHE_TTL', 300),
+                    )
+                    tracing.trace_log('answer_cache', 'store chars=%d', len(full_answer))
+
+                # 6.1 依据核验（严格证据模式）：检查引用编号是否有效、含数字/日期的
+                #     结论能否在对应原文块中找到。流式内容无法撤回，未通过时追加
+                #     核验提示，明确告知哪些结论未获原文支持，避免用户误信。
+                grounding = None
+                if strict_evidence and not should_refuse:
+                    grounding = rag.validate_answer_grounding(full_answer, results)
+                    notice = rag.build_grounding_notice(grounding)
+                    if notice:
+                        collected_tokens.append(notice)
+                        yield _format_sse('token', {'content': notice})
+                        full_answer = ''.join(collected_tokens)
+                    tracing.trace_log(
+                        'grounding',
+                        'verified=%s citations=%d unsupported=%d uncited=%d',
+                        grounding.get('verified'),
+                        len(grounding.get('citation_indices') or []),
+                        len(grounding.get('unsupported_numbers') or []),
+                        len(grounding.get('uncited_number_lines') or []),
+                    )
+
                 # 保存 AI 回答（流结束后写库）
                 if full_answer:
                     _persist_partial()
@@ -944,9 +1169,11 @@ class AskView(APIView):
                         assistant_msg.id, conversation.id, len(collected_tokens),
                     )
 
-                # 生成相关推荐（调用 LLM 生成 3 个相关问题；拒答时跳过）
+                # 生成相关推荐（模板化优先，不额外调用 LLM；拒答时跳过）
                 if not should_refuse:
-                    suggested = rag.generate_suggested_questions(question, full_answer)
+                    suggested = rag.generate_suggested_questions(
+                        question, full_answer, references=results,
+                    )
                     if suggested:
                         yield _format_sse('suggested', suggested)
 
@@ -964,6 +1191,7 @@ class AskView(APIView):
                 # 引用溯源
                 refs = build_references_events(
                     results, user_role, user_id, user_context=user_context,
+                    include_detail=strict_evidence,
                 )
                 if 'references' in refs:
                     yield _format_sse('references', refs['references'])
@@ -973,6 +1201,15 @@ class AskView(APIView):
                 # 图片（内联展示）
                 if images_events.get('images'):
                     yield _format_sse('images', images_events['images'])
+
+                # 依据核验结果（未通过时前端可高亮提示；verified=False 表示
+                # 回答中部分数字/结论未能在引用原文中核对到）
+                if grounding is not None:
+                    yield _format_sse('grounding', {
+                        'verified': grounding['verified'],
+                        'issues': grounding['issues'][:5],
+                        'citation_count': len(grounding.get('citation_indices') or []),
+                    })
 
                 # done 事件
                 yield _format_sse('done', {'message_id': assistant_msg.id})
@@ -994,6 +1231,8 @@ class AskView(APIView):
                 _persist_partial()
                 yield _format_sse('error', {'message': '回答生成失败，请重试', 'code': ErrorCode.SSE_ERROR.value})
             finally:
+                # 释放单飞标记：唤醒等待中的同问题请求（缓存已在上方写入）
+                _leave_answer_generation(answer_cache_key, answer_event)
                 # 兜底落库 + 保证流中断时 response_ms 也能回填（客户端断连、Django 回收 generator 时触发）
                 try:
                     _persist_partial()
@@ -1241,7 +1480,9 @@ class AskView(APIView):
             sp = (
                 f'{build_system_context()}\n\n'
                 '以下是通过搜索引擎找到的成都东软学院相关信息。请阅读并整理回答。\n\n'
-                '%s\n\n请列出信息来源链接。' % lines
+                '%s\n\n请列出信息来源链接。'
+                '只能依据上述搜索结果作答，搜索结果未提及的内容必须明确说明“未找到”，'
+                '禁止推测或补全。' % lines
             )
 
         def _s():
@@ -1437,6 +1678,8 @@ class VoiceAskView(APIView):
             'user_id': user.id, 'role': user.role,
             'college_id': user.college_id, 'department_id': user.department_id,
         }
+        # 语音通道与文本通道一致：教师/领导走证据严谨模式
+        strict_evidence = rag.requires_evidence_answer(user.role)
         parsed = {} if is_data_query else parse_query(question, user_context)
 
         # 处理或创建会话
@@ -1509,6 +1752,23 @@ class VoiceAskView(APIView):
                     hits, enum_doc_title = rag.try_expand_enumeration(
                         question, hits, user_context,
                     )
+
+                # 证据严谨模式：知识库无可靠命中时直接拒答，不调用 LLM 猜测
+                if strict_evidence:
+                    top_score = max((h.get('score', 0) for h in hits), default=0.0)
+                    if not hits or top_score < rag.active_admin_min_score():
+                        full_answer = '知识库暂无相关资料，无法给出可靠回答。'
+                        first_ts = time.time()
+                        yield _format_sse('token', {'content': full_answer})
+                        ai_msg = ChatMessage.objects.create(
+                            conversation=conv, role='assistant', content=full_answer,
+                        )
+                        ai_msg_ref[0] = ai_msg
+                        log.response_ms = int((first_ts - t0) * 1000) if first_ts else 0
+                        log.save()
+                        yield _format_sse('done', {'message_id': ai_msg.id})
+                        return
+
                 llm_q = question
                 if tag_list_name:
                     llm_q = (
@@ -1520,6 +1780,7 @@ class VoiceAskView(APIView):
                 messages = rag.build_rag_prompt(
                     llm_q, hits,
                     max_chars=rag.ENUM_CONTEXT_MAX_CHARS if (enum_doc_title or tag_list_name) else rag.CONTEXT_MAX_CHARS,
+                    strict_evidence=strict_evidence,
                 )
 
                 # 更新查询日志的 hits 信息
@@ -1534,14 +1795,26 @@ class VoiceAskView(APIView):
                 # 3. LLM 流式输出（穷举类问题放宽输出上限防止名单尾部截断）
                 for chunk in llm_client.chat_stream(
                     messages,
+                    temperature=0.1 if strict_evidence else 0.3,
                     max_tokens=4096 if (enum_doc_title or tag_list_name) else 2048,
                 ):
                     if chunk and first_ts is None:
                         first_ts = time.time()  # 思考时长终点：首字到达
                     full_answer += chunk
                     yield _format_sse('token', {'content': chunk})
+
+                # 依据核验：语音回答同样要求有原文支持，未通过时追加提示
+                grounding = None
+                if strict_evidence:
+                    grounding = rag.validate_answer_grounding(full_answer, hits)
+                    notice = rag.build_grounding_notice(grounding)
+                    if notice:
+                        full_answer += notice
+                        yield _format_sse('token', {'content': notice})
+
                 references = build_references_events(
                     hits, user.role, user.id, user_context=user_context,
+                    include_detail=strict_evidence,
                 )
                 persisted_refs = references.get('references_detail', [])
                 ai_msg = ChatMessage.objects.create(
@@ -1554,7 +1827,9 @@ class VoiceAskView(APIView):
                 log.save()
                 if 'references' in references:
                     yield _format_sse('references', references['references'])
-                if 'references_detail' in references and user.role in ('admin', 'super_admin', 'reviewer'):
+                if 'references_detail' in references and (
+                    user.role in ('admin', 'super_admin', 'reviewer') or strict_evidence
+                ):
                     yield _format_sse('references_detail', references['references_detail'])
                 # 未索引文档提示（知识库有匹配文件但暂不可检索，不作为 LLM 来源）
                 if pending_docs:
@@ -1565,6 +1840,12 @@ class VoiceAskView(APIView):
                             '暂时无法基于正文回答'
                         ),
                         'docs': pending_docs,
+                    })
+                if grounding is not None:
+                    yield _format_sse('grounding', {
+                        'verified': grounding['verified'],
+                        'issues': grounding['issues'][:5],
+                        'citation_count': len(grounding.get('citation_indices') or []),
                     })
                 yield _format_sse('done', {'message_id': ai_msg.id})
             except GeneratorExit:
@@ -1589,11 +1870,17 @@ class HotQuestionsView(APIView):
 
     GET /api/chat/hot-questions/?days=7&top_k=10
 
-    实时统计近期用户高频提问，按提问次数降序排列。
-    自动过滤与学习/学校/资料无关的噪音内容（如纯问候、测试消息、无意义短文本等）。
-    适合展示在智能问答主界面。
+    ⚠ 安全修复：
+        1. 仅对已登录用户开放（不再 AllowAny），避免匿名爬取原始提问
+        2. days / top_k 均有上限，防止扩大查询范围拖垮数据库
+        3. 仅展示出现 ≥ 3 次的问题，降低单次提问泄露概率
+
+    TODO（上线后重构）：
+        直接聚合 ChatMessage 原文仍有 PII 泄露风险。应改为：
+        - 仅展示人工审核后的 FAQ 条目（可由管理员从热点面板标记）
+        - 或对问题做聚类+脱敏后只返回摘要
     """
-    permission_classes = [permissions.AllowAny]
+    permission_classes = [permissions.IsAuthenticated]
 
     # 排除关键词（不区分大小写）：包含这些关键词的内容将被过滤掉
     EXCLUDE_KEYWORDS = [
@@ -1618,11 +1905,11 @@ class HotQuestionsView(APIView):
 
     # 仅当内容长度超过此值时计入热点（单位：字符）
     MIN_CONTENT_LENGTH = 4
+    MIN_OCCURRENCES = 3  # 至少出现 3 次才进热点，降低单次提问泄露概率
 
     @staticmethod
     def _is_noise(content: str) -> bool:
         """Python 层二次过滤：检测 SQL 层面难以表达的噪音模式"""
-        # 纯数字/符号/字母（无中文字符的学习相关内容）
         import re
         stripped = content.strip()
         # 去掉常见标点后检查是否全是非中文字符
@@ -1635,8 +1922,12 @@ class HotQuestionsView(APIView):
         return False
 
     def get(self, request, *args, **kwargs):
-        days = int(request.query_params.get('days', 7))
-        top_k = int(request.query_params.get('top_k', 10))
+        # 参数边界，防止滥查
+        try:
+            days = max(1, min(int(request.query_params.get('days', 7)), 30))
+            top_k = max(1, min(int(request.query_params.get('top_k', 10)), 20))
+        except (TypeError, ValueError):
+            days, top_k = 7, 10
 
         since = timezone.now() - timezone.timedelta(days=days)
 
@@ -1658,6 +1949,7 @@ class HotQuestionsView(APIView):
             .exclude(exclude_q)
             .values('content')
             .annotate(count=Count('id'))
+            .filter(count__gte=self.MIN_OCCURRENCES)
             .order_by('-count')[:top_k * 2]  # 多取一些，留给 Python 层二次过滤
         )
 

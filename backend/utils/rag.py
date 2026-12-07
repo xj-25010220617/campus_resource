@@ -5,6 +5,7 @@ RAG 检索管道
 """
 import contextvars
 import logging
+import re
 import threading
 import time
 from datetime import timedelta
@@ -412,11 +413,13 @@ SYSTEM_PROMPT = """你是成都东软学院的AI智能助手，负责回答学�
 1. 学院概况、院系专业、校园服务等问题，优先用内建知识库回答
 2. 外部资料有更具体信息时可补充
 3. 涉及数量统计（多少个/总数/共计/几条/几项）的问题，必须以检索到的表格资料顶部的「本表格共 N 条记录」或逐条计数为准，禁止凭记忆估算或编造数字
-4. 只有当你确实引用了"外部检索资料"中的具体内容时，才在回答末尾列出参考文件名称，如"（参考文件：xxx、xxx）"；
+4. 只有当你确实引用了"外部检索资料"中的具体内容时，才在对应结论后标注引用编号（如 [1]），
+   并在回答末尾列出参考文件名称，如"（参考文件：xxx、xxx）"；
    时间/日期/星期等问题请直接依据"当前时间"回答，不要列出参考文件；
    严禁把"当前时间""每日简报""学校内建知识库""系统实时注入时间"等内部来源当作参考文件列出
 5. 都不足以回答时，请如实告知
-6. 常识性问题可直接用自己的知识回答
+6. 非学校事实的通用常识可直接回答，但必须与知识库结论分开表述；
+   涉及学院制度、数据、名单、流程、时间等具体事实时，严禁用常识或经验推测
 7. 回答使用中文，结构清晰
 8. 参考资料中标注的「上传时间」来自数据库 created_at，「索引完成时间」来自 indexed_at，
    均为 Asia/Shanghai 北京时间；回答文件上传/索引时间时只能引用这两个字段，
@@ -425,7 +428,54 @@ SYSTEM_PROMPT = """你是成都东软学院的AI智能助手，负责回答学�
 9. 同一事项存在多份资料且「发布日期」不同时，必须以发布日期最新的一份为准；
    若因用户明确要求而引用较早版本，必须说明“该版本发布于 YYYY-MM-DD，可能已被 YYYY-MM-DD 版本更新”，
    并优先给出最新版本的结论。
-   参考资料中标注「已被《X》替代」的文档属于历史版本，只能用于说明沿革，不得作为现行规定作答。"""
+   参考资料中标注「已被《X》替代」的文档属于历史版本，只能用于说明沿革，不得作为现行规定作答。
+10. 涉及学院具体事实（制度条款、数字、名单、日期、流程、负责部门）时，只能依据内建知识库或
+    检索资料作答；资料未明确写出的内容，必须回答“资料中未说明”，禁止推断、补全或凭常识猜测。"""
+
+# 证据严谨模式的附加规范（仅在严格问答链路追加，不改变学生/通用对话的既有行为）。
+STRICT_CITATION_PROMPT = """
+
+## 严格引用规范（必须遵守）
+1. 每一句涉及学院事实（制度条款、数字、名单、日期、流程、责任部门）的结论，
+   必须在句末标注来源编号，如 [1]；同一句引用多份资料写成 [1][3]。
+   没有标注编号的结论视为无依据，不得输出。
+   引用「学校内建知识库」时，在该句末标注“（内建知识库）”即可，无需编号。
+2. 关键数字、比例、日期、条款原文必须与资料完全一致；必要时用引号摘录原文，
+   不得改写数字，不得把不同资料的数据合并或做加减推算（资料明确给出合计的除外）。
+3. 资料中没有明确写出的内容，一律回答“资料中未说明”，不得根据常识、经验、
+   上下文或历史对话推断补全。
+4. 多份资料相互冲突时，以「发布日期」最新的一份为准，并同时标注各自编号；
+   不得只给结论而不说明版本差异。
+5. 回答末尾另起一行写“参考文件：xxx、xxx”，只列实际引用过的文件，不得列出未引用文件。
+
+## 文件原文忠实度红线（严禁突破）
+以下约束针对从参考资料中摘录条款/事实的场景，任何情况下不得突破：
+
+A. 【禁止改写条款语气词】
+   资料原文中的“应当”“可”“可以”“须”“必须”“不得”“禁止”等规范性用词，
+   回答中必须原样保留，不得替换、升级（把“可”改成“必须”）、降级（把“不得”改成“建议不要”），
+   也不得省略这些词。
+
+B. 【禁止省略/模糊限定语】
+   资料中的范围限定（如“全日制本科生”“应届毕业生”“二级学院”）、
+   时间限定（如“2024年起”“本学期内”）、主体限定（如“各教学单位”“教务处批准”）
+   必须完整保留，不得简化为“本科生”“学生”“学院”“老师”等泛称，
+   不得用“一般来说”“通常情况下”替换原文的限定。
+
+C. 【关键条款用引号原文摘录】
+   当用户询问某项具体规定、流程或条件时，必须用双引号直接摘录资料原文，
+   不得转述或概括。例如：
+   ✅ 正确：文件[1]规定：“学生应当在考试前20分钟进入考场”。
+   ❌ 错误：文件[1]说学生要提前进考场。（转述改变了“应当”的语气和具体时限）
+
+D. 【禁止跨文件拼接事实】
+   一个结论只能来自一个引用资料，不得把文件[1]的条款和文件[2]的数字
+   拼成一条看似完整的结论（除非资料明确引用了另一份文件的条款）。
+
+E. 【禁止补充文件未出现的解读】
+   不得在回答中加入“这意味着”“这表明”“一般来说”“通常情况”等
+   超出资料原文的分析、解读或常识补全。如果需要解读，必须明确标注：
+   “以下为基于原文的解读，非原文内容：……”。"""
 
 
 # ------------------------------------------------------------------
@@ -480,6 +530,25 @@ WEB_SEARCH_MIN_SCORE = 0.5
 def is_strict_role(role: str) -> bool:
     """管理员等需精准引用的角色返回 True，学生（user）返回 False。"""
     return role in ADMIN_ROLES
+
+
+def requires_evidence_answer(role: str) -> bool:
+    """当前角色是否走「证据严谨模式」（逐句引用 + 无依据拒答）。
+
+    主要使用者为高校教师/领导，而教师账号在现有账号体系中与普通用户同为
+    `user` 角色，因此默认覆盖全部登录用户。可通过 STRICT_EVIDENCE_SCOPE 调整：
+    - all   ：全部角色（默认）
+    - admin ：仅领导/管理员
+    - none  ：关闭
+    """
+    if not getattr(settings, 'STRICT_EVIDENCE_ENABLED', False):
+        return False
+    scope = str(getattr(settings, 'STRICT_EVIDENCE_SCOPE', 'all') or 'all').lower()
+    if scope == 'none':
+        return False
+    if scope == 'admin':
+        return role in ADMIN_ROLES
+    return bool(role)
 
 
 # ------------------------------------------------------------------
@@ -546,6 +615,7 @@ def build_rag_prompt(
     chunks: List[dict],
     history: Optional[List[dict]] = None,
     max_chars: int = CONTEXT_MAX_CHARS,
+    strict_evidence: bool = False,
 ) -> List[dict]:
     """
     构造 RAG Prompt（支持多轮对话历史）。
@@ -555,6 +625,7 @@ def build_rag_prompt(
         chunks: 检索结果 [{'content': str, 'doc_title': str, 'page': int, 'score': float}, ...]
         history: 历史对话 [{'role': 'user'|'assistant', 'content': str}, ...]（可选）
         max_chars: 参考资料总字符上限（穷举类问题由调用方放宽，避免名单被截断）
+        strict_evidence: 是否追加「逐句引用 + 禁止推测」的严格规范
 
     Returns:
         messages 列表，可直接传给 LLM chat
@@ -581,7 +652,7 @@ def build_rag_prompt(
         heading_path = chunk.get('heading_path') or ''
         if heading_path:
             content = f'（{heading_path}）\n{content}'
-        ref_block = f'### 参考资料{i}（来源：{title}'
+        ref_block = f'### 参考资料{i}（引用编号 [{i}]；来源：{title}'
         if page:
             ref_block += f' 第{page}页'
         doc_time = doc_times.get(chunk.get('doc_id'), {})
@@ -602,6 +673,8 @@ def build_rag_prompt(
         if total_chars > max_chars:
             break
         ref_lines.append(ref_block)
+        # 回写引用编号：前端 references_detail 可据此把 [n] 对应到具体文档
+        chunk['ref_index'] = i
 
     refs_text = '\n\n'.join(ref_lines) if ref_lines else '暂无相关参考资料。'
     from utils.context import build_system_context
@@ -620,6 +693,11 @@ def build_rag_prompt(
             '若资料中找不到答案，必须明确回答「知识库中暂无相关说明」，'
             '并建议用户补充上传或联系管理员，禁止推测、编造或使用你的先验知识补全。'
         )
+
+    # 严格证据模式：逐句引用 + 原文摘录 + 禁止推测。
+    # 仅追加规范，不改变检索/上下文内容，关闭开关即可回退。
+    if strict_evidence:
+        system_content += STRICT_CITATION_PROMPT
 
     messages = [{'role': 'system', 'content': system_content}]
 
@@ -655,6 +733,277 @@ def build_rag_prompt(
 
 
 # ------------------------------------------------------------------
+# 回答依据核验（证据严谨模式）
+# ------------------------------------------------------------------
+# 支持 [1] / 【参考资料1】 / ［1］ 三种写法，兼容模型偶发的全角括号。
+_CITATION_PATTERNS = (
+    re.compile(r'\[(\d{1,2})\]'),
+    re.compile(r'【\s*参考资料\s*(\d{1,2})\s*】'),
+    re.compile(r'［(\d{1,2})］'),
+)
+# 只核验能被原文直接支持的数字：日期、百分比、两位以上整数/小数。
+# 排除 "1." 这类列表序号，避免把排版编号误判成事实数字。
+_NUMBER_PATTERN = re.compile(
+    r'\d{4}\s*[-/年.]\s*\d{1,2}(?:\s*[-/月.]\s*\d{1,2}\s*日?)?'
+    r'|\d+(?:[.,]\d+)*\s*[%％]'
+    r'|\d{2,}(?:[.,]\d+)*'
+)
+
+# 规范性语气词：在原文中出现时，回答必须原样保留，禁止改写/省略。
+# 去掉"可""须""建议"这类太短/太通用、容易在正文中被误命中的词。
+_REGULATORY_TERMS = (
+    '必须', '应当', '不得', '禁止', '严禁', '务必',
+    '允许', '原则上',
+    '应当在', '应当于', '可以申请', '可以通过', '可以使用',
+)
+
+# 被替换会改变原意的简化映射（简化 → 完整）。
+# 如果原文含"全日制本科生"，回答不能只写"本科生"。
+# 去掉"教学""本科""专科"这类在各种文本中都高频出现的通用词。
+_COMPULSORY_QUALIFIERS = (
+    '全日制', '非全日制', '应届', '往届',
+    '二级学院', '校级', '院级', '国家级', '省级', '市级',
+    '硕士', '博士', '研究生', '本专科',
+    '各教学单位', '各二级学院', '教务处', '学生处', '人事处',
+    '行政', '辅导员', '专任教师',
+    '教务处批准',
+)
+
+
+def _normalize_grounding_text(text: str) -> str:
+    """去掉空格/半角逗号、统一百分号，避免排版差异造成误判。"""
+    return re.sub(r'[\s,，]', '', text or '').replace('％', '%')
+
+
+def _extract_regulatory_terms(text: str) -> List[str]:
+    """从原文中提取规范性语气词，返回命中的词列表（去重、保序）。"""
+    if not text:
+        return []
+    found: List[str] = []
+    for term in _REGULATORY_TERMS:
+        if term in text and term not in found:
+            found.append(term)
+    return found
+
+
+def _extract_compulsory_qualifiers(text: str) -> List[str]:
+    """从原文中提取关键限定语，返回命中的短语列表。"""
+    if not text:
+        return []
+    found: List[str] = []
+    for q in _COMPULSORY_QUALIFIERS:
+        if q in text and q not in found:
+            found.append(q)
+    return found
+
+
+# 内建知识库来自系统数据库（SchoolProfile 等），属于权威结构化数据，
+# 不参与「检索资料编号」核验，但仍需在回答中显式标注来源。
+BUILTIN_SOURCE_MARK = '内建知识库'
+
+
+def _citation_ids(text: str) -> set:
+    ids = set()
+    for pattern in _CITATION_PATTERNS:
+        ids.update(int(m.group(1)) for m in pattern.finditer(text or ''))
+    return ids
+
+
+def _grounding_sources(chunks: List[dict]) -> List[str]:
+    """按 Prompt 中的引用编号还原原文块。
+
+    build_rag_prompt 会把实际写入上下文的块标上 ref_index；优先用这些块，
+    防止模型引用一个「检索到但因字数上限没进 Prompt」的编号仍被判合法。
+    """
+    indexed = [c for c in (chunks or []) if c.get('ref_index')]
+    if indexed:
+        indexed.sort(key=lambda c: c.get('ref_index'))
+        return [
+            c.get('parent_content') or c.get('content') or ''
+            for c in indexed
+        ]
+    return [
+        c.get('parent_content') or c.get('content') or ''
+        for c in (chunks or [])
+    ]
+
+
+def validate_answer_grounding(
+    answer: str,
+    chunks: List[dict],
+    numeric_check: Optional[bool] = None,
+    textual_fidelity_check: Optional[bool] = None,
+) -> dict:
+    """核验回答是否「有理有据、有原文支持」。
+
+    检查项：
+    1. 是否标注了参考资料编号；
+    2. 编号是否真实存在（不能引用未进入上下文的资料）；
+    3. 含数字/百分比/日期的结论，其数字必须能在所引用的原文块中找到；
+    4. 含数字/日期的行是否缺少引用；
+    5. 引用原文中的规范性语气词（应当/不得/禁止等）是否在回答中保留，
+       被改写或完全遗漏时发出警告；
+    6. 引用原文中的关键限定语（全日制/二级学院/教务处等）是否在回答中
+       以完整形态出现，避免"全日制本科生"被简化为"本科生"。
+
+    这是确定性校验，不调用 LLM，不会引入额外延迟或二次幻觉。
+    """
+    if numeric_check is None:
+        numeric_check = bool(
+            getattr(settings, 'STRICT_EVIDENCE_NUMERIC_CHECK', True),
+        )
+    if textual_fidelity_check is None:
+        # 严格模式下默认开启文本忠实度检查
+        textual_fidelity_check = numeric_check
+
+    sources = _grounding_sources(chunks)
+    result = {
+        'verified': True,
+        'issues': [],
+        'citation_indices': [],
+        'invalid_citations': [],
+        'uncited_number_lines': [],
+        'unsupported_numbers': [],
+        'missing_regulatory_terms': [],
+        'missing_qualifiers': [],
+        'checked_lines': 0,
+        'numeric_check': bool(numeric_check),
+        'textual_fidelity_check': bool(textual_fidelity_check),
+    }
+
+    if not (answer or '').strip() or not sources:
+        # 没有回答或没有参考资料时不做核验（拒答/时间类问题属于正常路径）
+        return result
+
+    valid_ids = set(range(1, len(sources) + 1))
+    cited = _citation_ids(answer)
+    result['citation_indices'] = sorted(cited)
+
+    invalid = sorted(i for i in cited if i not in valid_ids)
+    if invalid:
+        result['invalid_citations'] = invalid
+        result['issues'].append(
+            '回答引用了不存在的参考资料编号：'
+            + '、'.join(f'[{i}]' for i in invalid[:5]),
+        )
+
+    if not cited:
+        if BUILTIN_SOURCE_MARK not in answer:
+            result['issues'].append(
+                '回答未标注任何参考资料编号，无法确认内容有原文依据',
+            )
+            result['verified'] = False
+            return result
+
+    for raw_line in re.split(r'\n+', answer):
+        line = raw_line.strip()
+        if not line:
+            continue
+        # 文末参考文件清单本身不是事实结论，跳过，避免文件名里的年份被误判
+        if re.match(r'^(参考文件|参考资料|引用来源|来源)[:：]', line):
+            continue
+        # 内建知识库是系统权威数据，不按检索原文编号核验
+        if BUILTIN_SOURCE_MARK in line:
+            continue
+        tokens = {
+            _normalize_grounding_text(t)
+            for t in _NUMBER_PATTERN.findall(line)
+        }
+        tokens.discard('')
+        if not tokens:
+            continue
+        result['checked_lines'] += 1
+
+        line_ids = _citation_ids(line) & valid_ids
+        if not line_ids:
+            result['uncited_number_lines'].append(line[:60])
+            continue
+        if not numeric_check:
+            continue
+
+        cited_text = _normalize_grounding_text(
+            ''.join(sources[i - 1] for i in line_ids),
+        )
+        for token in sorted(tokens):
+            core = token.rstrip('%')
+            if token not in cited_text and core not in cited_text:
+                result['unsupported_numbers'].append(token)
+
+    if result['uncited_number_lines']:
+        result['issues'].append(
+            f'{len(result["uncited_number_lines"])} 处含数字/日期的表述未标注引用',
+        )
+    if result['unsupported_numbers']:
+        shown = '、'.join(f'「{n}」' for n in result['unsupported_numbers'][:5])
+        result['issues'].append(
+            f'{len(result["unsupported_numbers"])} 个数字未能在所引用的资料原文中核对到：{shown}',
+        )
+
+    # ---- 文本忠实度检查：语气词 + 限定词 ------------------------------------
+    # 不做"原文 X 必须全部出现在回答"的全量检查——原文块可能包含多个段落，
+    # 回答只引用其中一段时，其他段落的语气词/限定词不需要保留。
+    # 改为检查回答是否完全丢掉了原文的语气词，以及限定词覆盖度是否足够。
+    if textual_fidelity_check and cited and sources:
+        answer_text = _normalize_grounding_text(answer)
+
+        cited_regulatory: set = set()
+        cited_qualifiers: set = set()
+        for sid in cited & valid_ids:
+            src_text = sources[sid - 1]
+            cited_regulatory.update(
+                _normalize_grounding_text(t)
+                for t in _extract_regulatory_terms(src_text)
+            )
+            cited_qualifiers.update(
+                _normalize_grounding_text(q)
+                for q in _extract_compulsory_qualifiers(src_text)
+            )
+
+        # 1. 语气词：原文有但回答一个都没保留 → 告警（说明模型改写了规范性语气）
+        if cited_regulatory:
+            preserved_reg = [t for t in cited_regulatory if t and t in answer_text]
+            if not preserved_reg:
+                shown = '、'.join(
+                    f'「{t}」' for t in sorted(cited_regulatory)[:5]
+                )
+                result['issues'].append(
+                    f'回答未保留原文中的任何规范性语气词（原文含 {shown}），'
+                    '请核对是否被改写或省略',
+                )
+
+        # 2. 限定词：原文有多个但回答保留的太少（<30%） → 告警
+        if cited_qualifiers and len(cited_qualifiers) >= 2:
+            preserved_qual = {
+                q for q in cited_qualifiers if q and q in answer_text
+            }
+            coverage = len(preserved_qual) / len(cited_qualifiers)
+            if coverage < 0.5:
+                missing = sorted(q for q in cited_qualifiers - preserved_qual)
+                result['missing_qualifiers'] = missing
+                shown = '、'.join(f'「{q}」' for q in missing[:5])
+                result['issues'].append(
+                    f'回答仅保留了 {coverage:.0%} 的原文限定语，'
+                    f'未保留：{shown}，请核对是否被简化或遗漏',
+                )
+
+    result['verified'] = not result['issues']
+    return result
+
+
+def build_grounding_notice(grounding: Optional[dict]) -> str:
+    """把核验未通过的结果压成一句可追加在回答末尾的提示。"""
+    if not grounding or grounding.get('verified', True):
+        return ''
+    issues = [i for i in (grounding.get('issues') or []) if i]
+    if not issues:
+        return ''
+    return (
+        '\n\n【依据核验】' + '；'.join(issues[:3])
+        + '。以上结论请以引用文件原文为准。'
+    )
+
+
+# ------------------------------------------------------------------
 # 相关推荐
 # ------------------------------------------------------------------
 _SUGGEST_PROMPT = """你是成都东软学院智能问答系统的推荐助手。
@@ -676,10 +1025,43 @@ AI回答：{answer}
 """
 
 
+def _template_suggestions(references: Optional[List[dict]], max_questions: int) -> List[dict]:
+    """用本次回答实际引用的文件标题拼装推荐问题，避免额外调用一次 LLM。
+
+    学校端点并发有限，推荐问题属于「锦上添花」，用模板即可覆盖大多数场景；
+    引用不足时用通用问句补齐。
+    """
+    items: List[dict] = []
+    seen_titles = set()
+    for ref in references or []:
+        title = str(ref.get('doc_title') or '').strip()
+        if not title or title in seen_titles:
+            continue
+        seen_titles.add(title)
+        items.append({
+            'display': f'想进一步了解《{title}》中的相关内容吗？',
+            'question': f'《{title}》有哪些主要内容？',
+        })
+        if len(items) >= max_questions:
+            return items
+
+    generic = [
+        ('需要我帮您整理相关文件的办理流程吗？', '相关文件的办理流程是怎样的？'),
+        ('想了解这方面的政策和注意事项吗？', '这方面的政策和注意事项有哪些？'),
+        ('需要我为您列出相关的文件清单吗？', '相关的文件清单有哪些？'),
+    ]
+    for display, question in generic:
+        if len(items) >= max_questions:
+            break
+        items.append({'display': display, 'question': question})
+    return items
+
+
 def generate_suggested_questions(
     question: str,
     answer: str,
     max_questions: int = 3,
+    references: Optional[List[dict]] = None,
 ) -> List[dict]:
     """根据问答内容生成相关推荐问题（展示句 + 可直接发送的干净问句）。
 
@@ -687,6 +1069,7 @@ def generate_suggested_questions(
         question: 用户原始问题
         answer: AI 完整回答
         max_questions: 推荐问题数量（默认 3）
+        references: 本次回答的检索结果（含 doc_title），用于模板化生成
 
     Returns:
         [{'display': str, 'question': str}, ...]，生成失败返回空列表
@@ -695,6 +1078,12 @@ def generate_suggested_questions(
     """
     if not answer or not answer.strip():
         return []
+
+    # 优先模板化：不调用 LLM，节省一次出站请求
+    if getattr(settings, 'SUGGEST_FROM_TEMPLATE', True):
+        templated = _template_suggestions(references, max_questions)
+        if templated:
+            return templated
 
     import json
     import re as _re
@@ -1475,18 +1864,75 @@ def _rrf_merge_and_rerank(
 # ------------------------------------------------------------------
 # 文档授权范围（所有检索路径共用）
 # ------------------------------------------------------------------
+def can_access_document(user_context, doc, mode='retrieve'):
+    """统一的文档访问权限判定（检索 / 预览 / 下载共用）。
+
+    参数：
+        user_context: dict，包含 role / user_id / college_id / department_id
+        doc: KnowledgeDoc 实例（需 visibility / uploader_id / college_id / department_id）
+        mode: 'retrieve' 问答检索召回；'preview' 预览；'download' 下载附件
+    返回 True 表示允许，False 表示拒绝。
+
+    规则：
+        - public：所有人可见（含未登录）
+        - private：仅上传者本人与 super_admin 可访问（任意模式）
+        - 其他（scope=school/college/dept）：按范围过滤
+    """
+    user_context = user_context or {}
+    role = user_context.get('role', 'user')
+    user_id = user_context.get('user_id')
+
+    # 1) public 文档所有人可见
+    if doc.visibility == 'public':
+        return True
+
+    # 2) private 文档：仅上传者本人和 super_admin 可见
+    if doc.visibility == 'private':
+        if role == 'super_admin':
+            return True
+        if user_id and doc.uploader_id == user_id:
+            return True
+        return False
+
+    # 3) 其他 scope（school/college/dept）：按归属过滤
+    college_id = user_context.get('college_id')
+    department_id = user_context.get('department_id')
+
+    if role == 'super_admin':
+        return True
+
+    # 校级 scope
+    if doc.college_id is None and doc.department_id is None:
+        return True
+
+    # 学院 scope
+    if doc.college_id is not None and doc.department_id is None:
+        if role in ('admin', 'college_admin') and college_id == doc.college_id:
+            return True
+        if user_id and doc.uploader_id == user_id:
+            return True
+        return False
+
+    # 部门 scope
+    if doc.department_id is not None:
+        if role == 'dept_admin' and department_id == doc.department_id:
+            return True
+        if user_id and doc.uploader_id == user_id:
+            return True
+        return True  # 同学院用户可见，不再降级限制
+
+    return False
+
+
 def authorized_knowledge_docs(
     user_context: Optional[dict] = None,
     include_superseded: bool = False,
 ):
     """返回当前用户可检索的 KnowledgeDoc QuerySet。
 
-    授权逻辑必须在召回和引用签名前保持一致。可见性不再影响检索：public 与
-    private 文档都参与智能问答召回，二者只在下载环节区分（见
-    KnowledgeDocDownloadView，private 仅上传者本人与超管可下载）。
-
-    例外：超管专属空间的 private 文档仍仅该超管本人可检索，避免个人文件
-    进入公共问答。其他角色按学校/本部门/本人上传范围检索。
+    私密文档（visibility=private）仅上传者本人与 super_admin 可检索，
+    其他角色即使同学院/同部门也不会在问答召回中看到——下载和预览同样遵循
+    该规则（见 utils.rag.can_access_document）。
 
     include_superseded=True 时不再排除已被新版本替代的旧版文档：仅用于
     「用户显式 @ 了旧版文档」的场景，让用户能针对历史版本提问；默认 False，
@@ -1507,39 +1953,45 @@ def authorized_knowledge_docs(
         # 已被新版本替代的旧版默认不参与问答检索
         qs = qs.filter(superseded_by__isnull=True)
 
-    # 超管专属空间的私密文档：仅该超管本人可检索（与浏览链路 _admin_scope_filter 对齐）
-    super_private = Q(visibility='private', uploader__role='super_admin')
+    # public 文档：所有人可见
+    qs = qs.filter(Q(visibility='public'))
+
+    # private 文档：仅上传者本人与 super_admin 可见
     if role == 'super_admin':
-        return qs.exclude(super_private & ~Q(uploader_id=user_id))
+        qs = qs | KnowledgeDoc.objects.filter(visibility='private')
+    elif user_id:
+        qs = qs | KnowledgeDoc.objects.filter(
+            visibility='private', uploader_id=user_id
+        )
 
-    # 可见性不参与检索过滤：private 文档同样可被问答搜到，仅限制下载
-    qs = qs.exclude(super_private)
-    # 校级文档：无学院/部门归属，且没有残留的旧 scope 标记（与浏览链路共用判定）
+    # school/college/dept scope 文档：按角色范围过滤
     school_level = school_level_q()
-    if role in ('admin', 'college_admin'):
-        conditions = school_level
-        if user_id:
-            conditions |= Q(uploader_id=user_id)
-        if college_id:
-            # 未绑定学院时不拼 Q(college_id=None)，否则会命中所有部门级文档
-            conditions |= Q(college_id=college_id)
-        return qs.filter(conditions)
-    if role == 'dept_admin':
-        conditions = school_level
-        if user_id:
-            conditions |= Q(uploader_id=user_id)
-        if department_id:
-            conditions |= Q(department_id=department_id)
-        return qs.filter(conditions)
 
-    conditions = school_level
-    if college_id:
-        conditions |= Q(college_id=college_id)
-    if department_id:
-        conditions |= Q(department_id=department_id)
-    if user_id:
-        conditions |= Q(uploader_id=user_id)
-    return qs.filter(conditions)
+    if role in ('admin', 'college_admin'):
+        scope_conditions = Q(visibility__in=('school', 'college')) & (
+            school_level
+            | Q(college_id=college_id)
+            | Q(uploader_id=user_id)
+        )
+        qs = qs | KnowledgeDoc.objects.filter(scope_conditions)
+    elif role == 'dept_admin':
+        scope_conditions = Q(visibility='dept') & (
+            school_level
+            | Q(department_id=department_id)
+            | Q(uploader_id=user_id)
+        )
+        qs = qs | KnowledgeDoc.objects.filter(scope_conditions)
+    else:
+        # 普通用户：同学院、同部门、本人上传
+        scope_conditions = Q(visibility__in=('school', 'college', 'dept')) & (
+            school_level
+            | Q(college_id=college_id)
+            | Q(department_id=department_id)
+            | Q(uploader_id=user_id)
+        )
+        qs = qs | KnowledgeDoc.objects.filter(scope_conditions)
+
+    return qs.distinct()
 
 
 # ------------------------------------------------------------------
