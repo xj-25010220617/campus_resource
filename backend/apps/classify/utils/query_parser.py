@@ -16,6 +16,8 @@ import logging
 import re
 from typing import Optional
 
+from django.conf import settings
+
 logger = logging.getLogger(__name__)
 
 
@@ -123,6 +125,7 @@ def _parse_by_llm(question: str) -> Optional[dict]:
         messages=[{'role': 'user', 'content': prompt}],
         temperature=0.0,
         max_tokens=200,
+        model=getattr(settings, 'QWEN_LIGHT_MODEL', None),
     )
     if not raw:
         return None

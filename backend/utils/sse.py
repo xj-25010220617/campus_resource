@@ -203,11 +203,16 @@ def build_references_events(
     user_role: str,
     user_id: int = None,
     user_context: dict = None,
+    include_detail: bool = False,
 ) -> dict:
     """构造来源事件，并在生成签名 URL 前完成文档授权校验。
 
     KnowledgeDoc 来源会返回文件元数据；网页、FAQ 等非文件来源只返回
     经过校验的来源 URL，不会把检索结果中的任意 OSS key 当作可信输入。
+
+    include_detail=True 时，即使角色是普通 user 也返回明细（教师账号当前
+    与普通用户同为 user 角色，需要看到原文片段/页码来核对回答依据）。
+    明细仍逐条走 authorized_knowledge_docs 授权，不会越权。
     """
     if not search_results:
         return {'references': {'count': 0, 'summary': '未找到相关参考资料'}}
@@ -250,8 +255,9 @@ def build_references_events(
             )
         }
 
-    # 普通用户只看到授权后的数量摘要。
-    if user_role == 'user':
+    # 普通用户默认只看到授权后的数量摘要；证据严谨模式下开放明细，
+    # 让教师/领导能看到原文片段与页码，核对回答是否有依据。
+    if user_role == 'user' and not include_detail:
         count = sum(1 for result in qualified if result.get('doc_id') in docs_by_id)
         return {
             'references': {
@@ -275,6 +281,8 @@ def build_references_events(
                 'file_name': doc.file_name,
                 'page': result.get('page', 0),
                 'chunk_index': result.get('chunk_index'),
+                # Prompt 中的引用编号（[1]/[2]…），前端据此把回答里的编号映射到文档
+                'ref_index': result.get('ref_index'),
                 'score': result.get('score', 0),
                 'content_snippet': result.get('content', '')[:200],
                 'source_url': doc.source_url or '',
@@ -320,6 +328,7 @@ def build_references_events(
                 'content_snippet': result.get('content', '')[:200],
                 'source_url': source_url,
                 'download_url': '',
+                'ref_index': result.get('ref_index'),
                 'created_at': None,
                 'created_at_display': '',
                 'indexed_at': None,

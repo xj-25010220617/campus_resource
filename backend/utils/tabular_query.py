@@ -437,6 +437,7 @@ def generate_sql(question: str, schema: dict) -> str:
         max_tokens=256,
         timeout=getattr(settings, 'TABULAR_SQL_LLM_TIMEOUT', 8.0),
         max_retries=1,
+        model=getattr(settings, 'QWEN_LIGHT_MODEL', None),
     )
     return _clean_sql(raw)
 
@@ -460,6 +461,7 @@ def _repair_sql(question: str, schema: dict, prev_sql: str, problem: str) -> str
         max_tokens=256,
         timeout=getattr(settings, 'TABULAR_SQL_LLM_TIMEOUT', 8.0),
         max_retries=1,
+        model=getattr(settings, 'QWEN_LIGHT_MODEL', None),
     )
     return _clean_sql(raw)
 

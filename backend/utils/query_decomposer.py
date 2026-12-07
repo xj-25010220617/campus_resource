@@ -55,6 +55,7 @@ def decompose_question(question: str) -> List[str]:
             temperature=0.0,
             max_tokens=200,
             timeout=timeout,
+            model=getattr(settings, 'QWEN_LIGHT_MODEL', None),
         )
     except Exception as e:
         logger.warning('查询分解失败，退回单查询：%s', e)

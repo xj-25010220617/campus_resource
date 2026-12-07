@@ -73,7 +73,11 @@ def grade_sufficiency(
     user_context: Optional[dict] = None,
 ) -> Optional[dict]:
     """返回 {'sufficient': bool, 'missing': str}；关闭或失败时返回 None。"""
-    if not getattr(settings, 'RAG_GRADER_ENABLED', False):
+    strict_grader = (
+        getattr(settings, 'STRICT_EVIDENCE_ENABLED', False)
+        and getattr(settings, 'STRICT_EVIDENCE_GRADER', False)
+    )
+    if not (getattr(settings, 'RAG_GRADER_ENABLED', False) or strict_grader):
         return None
     if not hits:
         return {'sufficient': False, 'missing': '未检索到任何资料'}
@@ -103,6 +107,7 @@ def grade_sufficiency(
             temperature=0.0,
             max_tokens=120,
             timeout=timeout,
+            model=getattr(settings, 'QWEN_LIGHT_MODEL', None),
         )
     except Exception as e:
         # fail-open：判定失败不能影响正常问答

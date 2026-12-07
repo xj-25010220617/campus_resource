@@ -47,6 +47,19 @@ ALIYUN_EMBED_BASE_URL = getattr(
     'https://dashscope.aliyuncs.com/compatible-mode/v1',
 )
 
+# 学校 OpenAI 兼容 Embedding（EMBED_BACKEND=school）
+SCHOOL_EMBED_API_KEY = getattr(settings, 'SCHOOL_EMBED_API_KEY', '')
+SCHOOL_EMBED_MODEL = getattr(settings, 'SCHOOL_EMBED_MODEL', 'nsu/Qwen3-Embedding-0.6B')
+SCHOOL_EMBED_BASE_URL = getattr(
+    settings, 'SCHOOL_EMBED_BASE_URL', 'https://token.nsu.edu.cn/v1',
+)
+SCHOOL_EMBED_BATCH_SIZE = max(
+    1, min(int(getattr(settings, 'SCHOOL_EMBED_BATCH_SIZE', 10) or 10), 25),
+)
+SCHOOL_EMBED_MAX_CHARS = max(
+    1, int(getattr(settings, 'SCHOOL_EMBED_MAX_CHARS', 2000) or 2000),
+)
+
 # 本地模型（仅 EMBED_BACKEND=local 时生效）
 LOCAL_EMBED_MODEL = getattr(settings, 'LOCAL_EMBED_MODEL', 'BAAI/bge-base-zh-v1.5')
 
@@ -118,9 +131,55 @@ class LLMClient:
     VECTOR_DIM = getattr(settings, 'EMBED_VECTOR_DIM', 768)  # 唯一事实源见 settings.EMBED_VECTOR_DIM
 
     def __init__(self):
+        # Embedding 配置：默认阿里云，EMBED_BACKEND=school 时切到学校端点
         self.embed_api_key = ALIYUN_EMBED_API_KEY
         self.embed_base_url = ALIYUN_EMBED_BASE_URL
+        self.embed_model = ALIYUN_EMBED_MODEL
+        self.embed_dimensions = ALIYUN_EMBED_DIMENSIONS
+        self.embed_batch_size = ALIYUN_EMBED_BATCH_SIZE
+        self.embed_max_chars = ALIYUN_EMBED_MAX_CHARS
+        self.embed_service = 'aliyun_embed'
+        self.embed_label = '阿里云'
+        if EMBED_BACKEND == 'school':
+            self.embed_api_key = SCHOOL_EMBED_API_KEY
+            self.embed_base_url = SCHOOL_EMBED_BASE_URL
+            self.embed_model = SCHOOL_EMBED_MODEL
+            self.embed_dimensions = 0  # 学校模型固定 1024 维，不传 dimensions
+            self.embed_batch_size = SCHOOL_EMBED_BATCH_SIZE
+            self.embed_max_chars = SCHOOL_EMBED_MAX_CHARS
+            self.embed_service = 'school_embed'
+            self.embed_label = '学校'
         self._provider = build_provider()
+        self._vision_provider = self._build_vision_provider()
+
+    def _build_vision_provider(self):
+        """按 VISION_PROVIDER 构造独立视觉 Provider；off/配置不全时返回 None。"""
+        mode = (getattr(settings, 'VISION_PROVIDER', 'off') or 'off').strip().lower()
+        if mode == 'off':
+            return None
+        if mode == 'qwen':
+            # 复用主对话端点，但必须确实配置了 VL 模型
+            if getattr(self._provider, 'api_key', '') and getattr(self._provider, 'vl_model', ''):
+                return self._provider
+            logger.warning('VISION_PROVIDER=qwen 但主 Provider 缺少 API Key 或 VL 模型，视觉已关闭')
+            return None
+        if mode in ('deepseek', 'custom', 'openai'):
+            from .llm_provider import QwenProvider
+            api_key = getattr(settings, 'VISION_API_KEY', '') or ''
+            base_url = getattr(settings, 'VISION_BASE_URL', '') or ''
+            model = getattr(settings, 'VISION_MODEL', '') or ''
+            if api_key and base_url and model:
+                return QwenProvider(api_key=api_key, base_url=base_url, vl_model=model)
+            logger.warning(
+                'VISION_PROVIDER=%s 但 VISION_BASE_URL/API_KEY/MODEL 不完整，视觉已关闭', mode,
+            )
+            return None
+        logger.warning('未知 VISION_PROVIDER=%s，视觉已关闭', mode)
+        return None
+
+    def vision_available(self) -> bool:
+        """是否存在可用的视觉 Provider（供图片分类等调用方先行判断）。"""
+        return self._vision_provider is not None
 
     @property
     def embed_headers(self):
@@ -137,7 +196,7 @@ class LLMClient:
         文本向量化（多后端自动降级）。
 
         优先顺序：
-        1. 阿里云百炼（已配置 API Key 时自动启用）
+        1. 阿里云百炼 / 学校 OpenAI 兼容接口（EMBED_BACKEND 指定且已配置 API Key）
         2. 本地 sentence-transformers（默认）
         3. Mock Embedding（hash 向量）
 
@@ -151,14 +210,25 @@ class LLMClient:
         if not texts:
             return []
 
-        # 后端 1: 阿里云百炼（已配置 API Key 时自动启用）
-        if EMBED_BACKEND == 'aliyun' and ALIYUN_EMBED_API_KEY:
-            if not _check_ascii('ALIYUN_EMBED_API_KEY', ALIYUN_EMBED_API_KEY):
-                logger.error('EMBED_BACKEND=aliyun 但 API Key 含非 ASCII 字符，跳过阿里云（修复 .env 后重启）')
-            elif not _check_ascii('ALIYUN_EMBED_BASE_URL', self.embed_base_url):
-                logger.error('EMBED_BACKEND=aliyun 但 Base URL 含非 ASCII 字符，跳过阿里云（修复 .env 后重启）')
+        # 后端 1: 云服务（阿里云 / 学校），均为 OpenAI 兼容接口
+        if EMBED_BACKEND in ('aliyun', 'school'):
+            if not self.embed_api_key:
+                logger.error(
+                    '%s Embedding 未配置 API Key（EMBED_BACKEND=%s），跳过云端',
+                    self.embed_label, EMBED_BACKEND,
+                )
+            elif not _check_ascii(f'{EMBED_BACKEND.upper()}_EMBED_API_KEY', self.embed_api_key):
+                logger.error(
+                    'EMBED_BACKEND=%s 但 API Key 含非 ASCII 字符，跳过云端（修复 .env 后重启）',
+                    EMBED_BACKEND,
+                )
+            elif not _check_ascii(f'{EMBED_BACKEND.upper()}_EMBED_BASE_URL', self.embed_base_url):
+                logger.error(
+                    'EMBED_BACKEND=%s 但 Base URL 含非 ASCII 字符，跳过云端（修复 .env 后重启）',
+                    EMBED_BACKEND,
+                )
             else:
-                result = self._embed_via_aliyun(texts)
+                result = self._embed_via_openai(texts)
                 if result:
                     return result
 
@@ -188,21 +258,21 @@ class LLMClient:
             logger.error(f'本地 Embedding 失败: {e}')
             return None
 
-    def _embed_via_aliyun(self, texts: List[str]) -> Optional[List[List[float]]]:
-        """通过阿里云百炼（OpenAI 兼容模式）获取向量。
+    def _embed_via_openai(self, texts: List[str]) -> Optional[List[List[float]]]:
+        """通过 OpenAI 兼容 Embedding 接口获取向量（阿里云 / 学校共用）。
 
-        自动分批（条数由 ALIYUN_EMBED_BATCH_SIZE 控制，默认 10）；单条文本
-        超过 ALIYUN_EMBED_MAX_CHARS 时先截断——一条超长 chunk 会让整批失败，
-        截断比丢整批划算。设置了 ALIYUN_EMBED_DIMENSIONS 时透传 dimensions
-        参数（v4 支持 512~2048）。
+        自动分批（self.embed_batch_size，默认 10）；单条文本超过
+        self.embed_max_chars 时先截断——一条超长 chunk 会让整批失败，
+        截断比丢整批划算。仅阿里云在配置了 dimensions 时透传该参数。
 
         API 格式 (OpenAI-compatible):
             POST {base_url}/embeddings
-            {"model": "text-embedding-v4", "input": ["text1", "text2"]}
+            {"model": "...", "input": ["text1", "text2"]}
             → {"data": [{"embedding": [...], "index": 0}, ...]}
         """
         url = f'{self.embed_base_url.rstrip("/")}/embeddings'
-        batch_size = ALIYUN_EMBED_BATCH_SIZE
+        batch_size = self.embed_batch_size
+        label = self.embed_label
 
         # 截断 + 空串保护（空 input 部分后端会直接 400）
         prepared = []
@@ -211,20 +281,20 @@ class LLMClient:
             if not text or not text.strip():
                 prepared.append(' ')
                 continue
-            if len(text) > ALIYUN_EMBED_MAX_CHARS:
+            if len(text) > self.embed_max_chars:
                 truncated += 1
-                prepared.append(text[:ALIYUN_EMBED_MAX_CHARS])
+                prepared.append(text[:self.embed_max_chars])
             else:
                 prepared.append(text)
         if truncated:
             logger.warning(
-                '阿里云 Embedding 截断 %d/%d 条超长文本（上限 %d 字符）',
-                truncated, len(texts), ALIYUN_EMBED_MAX_CHARS,
+                '%s Embedding 截断 %d/%d 条超长文本（上限 %d 字符）',
+                label, truncated, len(texts), self.embed_max_chars,
             )
 
-        payload_base = {'model': ALIYUN_EMBED_MODEL}
-        if ALIYUN_EMBED_DIMENSIONS > 0:
-            payload_base['dimensions'] = ALIYUN_EMBED_DIMENSIONS
+        payload_base = {'model': self.embed_model}
+        if self.embed_dimensions > 0:
+            payload_base['dimensions'] = self.embed_dimensions
 
         all_embeddings = []
         for start in range(0, len(prepared), batch_size):
@@ -232,7 +302,7 @@ class LLMClient:
             for attempt in range(MAX_RETRIES):
                 try:
                     resp = ExternalClient.post(
-                        'aliyun_embed',
+                        self.embed_service,
                         url,
                         headers=self.embed_headers,
                         json={**payload_base, 'input': batch},
@@ -243,24 +313,24 @@ class LLMClient:
                         data['data'].sort(key=lambda x: x['index'])
                         vectors = [item['embedding'] for item in data['data']]
                         # 维度校验：只查首批即可暴露"模型/维度配置不一致"，
-                        # 否则错误会推迟到写 Milvus 时才以 expected dim 报出。
+                        # 否则错误会推迟到写入向量库时才以 expected dim 报出。
                         if vectors and len(vectors[0]) != self.VECTOR_DIM:
                             logger.error(
-                                '阿里云 Embedding 维度不一致：模型 %s 返回 %d 维，'
-                                'settings.EMBED_VECTOR_DIM=%d。请改 EMBED_VECTOR_DIM '
-                                '或 ALIYUN_EMBED_DIMENSIONS，并重跑 reindex_all 重建集合',
-                                ALIYUN_EMBED_MODEL, len(vectors[0]), self.VECTOR_DIM,
+                                '%s Embedding 维度不一致：模型 %s 返回 %d 维，'
+                                'settings.EMBED_VECTOR_DIM=%d。请改 EMBED_VECTOR_DIM，'
+                                '并重跑 reindex_all 重建向量库',
+                                label, self.embed_model, len(vectors[0]), self.VECTOR_DIM,
                             )
                             return None
                         all_embeddings.extend(vectors)
                         break  # batch done, next
                     else:
                         logger.warning(
-                            f'阿里云 Embedding 失败 (attempt {attempt+1}): '
-                            f'status={resp.status_code} body={resp.text[:200]}'
+                            '%s Embedding 失败 (attempt %d): status=%d body=%s',
+                            label, attempt + 1, resp.status_code, resp.text[:200],
                         )
                 except Exception as e:
-                    logger.warning(f'阿里云 Embedding 异常 (attempt {attempt+1}): {e}')
+                    logger.warning('%s Embedding 异常 (attempt %d): %s', label, attempt + 1, e)
 
                 if attempt < MAX_RETRIES - 1:
                     _retry_sleep(attempt + 1)
@@ -268,7 +338,7 @@ class LLMClient:
                     return None  # this batch failed entirely
 
         if all_embeddings:
-            logger.info(f'阿里云 Embedding OK: {len(all_embeddings)}条 dim={len(all_embeddings[0])}')
+            logger.info('%s Embedding OK: %d条 dim=%d', label, len(all_embeddings), len(all_embeddings[0]))
             return all_embeddings
         return None
 
@@ -301,7 +371,12 @@ class LLMClient:
         )
 
     def chat_vision(self, text, image_data_urls, model=None, temperature=0.0, max_tokens=800):
-        return self._provider.chat_vision(text, image_data_urls, model=model, temperature=temperature, max_tokens=max_tokens)
+        if self._vision_provider is None:
+            return None
+        return self._vision_provider.chat_vision(
+            text, image_data_urls, model=model,
+            temperature=temperature, max_tokens=max_tokens,
+        )
 
     def chat_stream(self, messages, model=None, temperature=0.3, max_tokens=2048):
         yield from self._provider.chat_stream(messages, model=model, temperature=temperature, max_tokens=max_tokens)
