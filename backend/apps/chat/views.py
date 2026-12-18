@@ -1369,15 +1369,21 @@ class AskView(APIView):
 
         # 构造 Prompt：把网页内容作为上下文给 LLM
         from utils.context import build_system_context
-        source_desc = f'（{topic}）' if topic else ''
+        from utils.untrusted import (
+            UNTRUSTED_CONTENT_POLICY, neutralize_special_tokens, wrap_untrusted,
+        )
+        source_desc = f'（{neutralize_special_tokens(str(topic))[:100]}）' if topic else ''
+        safe_url = neutralize_special_tokens(str(url))[:500]
+        wrapped_page = wrap_untrusted(page_text, source='网页正文', max_chars=6000)
         system_prompt = (
             f'{build_system_context()}\n\n'
             '你是一个网站内容分析助手。用户要求查看网站内容，你已实时获取了该页面的内容。'
             '请阅读并回答用户的问题。\n\n'
-            f'网页地址：{url} {source_desc}\n'
-            f'网页内容：\n---\n{page_text}\n---\n\n'
+            f'网页地址：{safe_url} {source_desc}\n'
+            f'网页内容：\n{wrapped_page}\n\n'
             '请根据获取到的网页内容直接回答。如果页面内容是导航菜单而非具体文章，'
             '请如实告知用户该页面上有哪些栏目或链接可供查看。'
+            + UNTRUSTED_CONTENT_POLICY
         )
 
         def event_stream():
@@ -1470,11 +1476,18 @@ class AskView(APIView):
         ChatMessage.objects.create(conversation=conv, role='user', content=question)
         msg = ChatMessage.objects.create(conversation=conv, role='assistant', content='')
 
+        from utils.untrusted import UNTRUSTED_CONTENT_POLICY, wrap_untrusted
         if not results:
             sp = f'{build_system_context()}\n\n你搜索了 "%s" 但没有找到结果，请如实告知。' % question
         else:
             lines = '\n'.join(
-                '%d. [%s](%s)\n   %s' % (i+1, r['title'], r['url'], r['snippet'])
+                '%d.\n%s' % (
+                    i + 1,
+                    wrap_untrusted(
+                        '%s\n%s\n%s' % (r['title'], r['url'], r['snippet']),
+                        source=f'搜索结果{i + 1}', max_chars=2000,
+                    ),
+                )
                 for i, r in enumerate(results)
             )
             sp = (
@@ -1482,7 +1495,7 @@ class AskView(APIView):
                 '以下是通过搜索引擎找到的成都东软学院相关信息。请阅读并整理回答。\n\n'
                 '%s\n\n请列出信息来源链接。'
                 '只能依据上述搜索结果作答，搜索结果未提及的内容必须明确说明“未找到”，'
-                '禁止推测或补全。' % lines
+                '禁止推测或补全。%s' % (lines, UNTRUSTED_CONTENT_POLICY)
             )
 
         def _s():

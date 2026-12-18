@@ -645,8 +645,12 @@ def build_rag_prompt(
                 'superseded_by__title',
             )
         }
+    from utils.untrusted import (
+        UNTRUSTED_CONTENT_POLICY, neutralize_special_tokens, wrap_untrusted,
+    )
     for i, chunk in enumerate(chunks, 1):
-        title = chunk.get('doc_title', '未知文档')
+        title = neutralize_special_tokens(str(chunk.get('doc_title') or '未知文档'))
+        title = title.replace('\n', ' ')[:200]
         page = chunk.get('page', 0)
         content = chunk.get('parent_content') or chunk.get('content', '')
         heading_path = chunk.get('heading_path') or ''
@@ -667,8 +671,10 @@ def build_rag_prompt(
             ref_block += f'，发布日期：{freshness.isoformat()}'
         superseded_title = doc_time.get('superseded_by__title')
         if superseded_title:
-            ref_block += f'，已被《{superseded_title}》替代（历史版本）'
-        ref_block += f'）\n{content}'
+            safe_superseded = neutralize_special_tokens(str(superseded_title)).replace('\n', ' ')[:200]
+            ref_block += f'，已被《{safe_superseded}》替代（历史版本）'
+        # 外部文本统一包裹为不可信数据（总字符预算仍由 max_chars 控制）
+        ref_block += f'）\n' + wrap_untrusted(content, source=f'参考资料{i}')
         total_chars += len(ref_block)
         if total_chars > max_chars:
             break
@@ -682,7 +688,7 @@ def build_rag_prompt(
         knowlege=build_school_knowledge_from_db(),
         references=refs_text,
         context=build_system_context(),
-    )
+    ) + UNTRUSTED_CONTENT_POLICY
 
     # 证据不足标记（由 retrieve 写入）：明确要求模型在资料找不到答案时
     # 回答"知识库暂无"，而不是用常识补全。仅提示，不改变正常作答路径。
@@ -1913,13 +1919,25 @@ def can_access_document(user_context, doc, mode='retrieve'):
             return True
         return False
 
-    # 部门 scope
+    # 部门 scope：fail-closed，必须显式命中部门、学院或上传者
     if doc.department_id is not None:
-        if role == 'dept_admin' and department_id == doc.department_id:
+        if role == 'super_admin':
             return True
         if user_id and doc.uploader_id == user_id:
             return True
-        return True  # 同学院用户可见，不再降级限制
+        # 管理角色按归属范围放行
+        if role in ('dept_admin', 'admin', 'college_admin') and department_id \
+                and department_id == doc.department_id:
+            return True
+        if role in ('admin', 'college_admin') and college_id \
+                and doc.college_id is not None and college_id == doc.college_id:
+            return True
+        # 普通用户 / 审核员：同部门或同学院可见（与 _rag_scope_filter 口径一致）
+        if department_id and department_id == doc.department_id:
+            return True
+        if college_id and doc.college_id is not None and college_id == doc.college_id:
+            return True
+        return False
 
     return False
 
