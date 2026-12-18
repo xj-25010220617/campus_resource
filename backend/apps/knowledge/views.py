@@ -34,6 +34,7 @@ from utils.parsers import CleanJSONParser
 
 from .acl import school_level_q
 from .extractor import extract_freshness_for_doc
+from .throttles import UploadThrottleMixin
 from .folders import (
     find_accessible_folder,
     folder_subtree_ids,
@@ -487,7 +488,7 @@ class KnowledgeDocBatchDeleteView(APIView):
                 deleted += 1
             except Exception as e:
                 failed += 1
-                errors.append({'id': doc_id, 'detail': str(e)})
+                errors.append({'id': doc_id, 'detail': '删除失败，请稍后重试'})
                 logger.error(f'批量删除失败 id={doc_id}: {e}')
 
         return Response({
@@ -1065,7 +1066,7 @@ class DocRelationDeleteView(APIView):
     tags=['文件上传'],
     operation_id='获取上传凭证',
 )
-class UploadSTSView(APIView):
+class UploadSTSView(UploadThrottleMixin, APIView):
     """
     获取 OSS 直传 STS 凭证（含 MD5 去重检查）
 
@@ -1140,7 +1141,7 @@ class UploadSTSView(APIView):
     tags=['文件上传'],
     operation_id='上传完成回调',
 )
-class UploadCallbackView(APIView):
+class UploadCallbackView(UploadThrottleMixin, APIView):
     """
     OSS 上传完成回调，创建知识文档记录
 
@@ -1183,11 +1184,34 @@ class UploadCallbackView(APIView):
                 data['oss_key'], request.user.id, sts_info,
             )
             raise ValidationError({'oss_key': '上传凭证已失效或无权注册该对象'})
+        # 回调声明必须与 STS 签发时一致，防止换文件名/换类型绕过校验
+        if sts_info.get('md5') and str(sts_info['md5']).lower() != str(data['md5']).lower():
+            raise ValidationError({'md5': '文件 MD5 与上传凭证不一致'})
+        if sts_info.get('file_name') and sts_info['file_name'] != data['file_name']:
+            raise ValidationError({'file_name': '文件名与上传凭证不一致'})
         # 消费掉，防止同一 oss_key 被重复注册
         cache.delete(f'sts_upload_{data["oss_key"]}')
 
         # 校验分类关联数据合法性
         self._validate_classification(data)
+
+        # 复核 OSS 实际对象：大小、ETag（单次 PUT 即 MD5）与文件头魔数必须与客户端声明一致，
+        # 禁止仅信任客户端上报的 file_size / md5 / file_type
+        from utils.file_signature import verify_file_signature
+        oss_meta = oss_client.stat_object(data['oss_key'])
+        if not oss_meta:
+            raise ValidationError({'oss_key': '文件尚未上传成功或对象不存在'})
+        if oss_meta['size'] != int(data['file_size']):
+            raise ValidationError({'file_size': '文件大小与 OSS 实际对象不一致'})
+        claimed_md5 = str(data['md5'] or '').strip().lower()
+        if oss_meta['etag'] and oss_meta['etag'] != claimed_md5:
+            raise ValidationError({'md5': '文件 MD5 与 OSS 实际对象不一致'})
+        file_ext = data['file_name'].rsplit('.', 1)[-1].lower() if '.' in data['file_name'] else ''
+        head = oss_client.read_object_head(data['oss_key'], 64)
+        try:
+            verify_file_signature(file_ext, head)
+        except ValueError as exc:
+            raise ValidationError({'file': str(exc)})
 
         # 我的专属空间：仅超管生效，文件固定校级归属且仅本人可见
         personal = bool(data.get('personal')) and request.user.role == 'super_admin'
@@ -1303,7 +1327,7 @@ class UploadCallbackView(APIView):
 
 
 
-class TextUploadView(APIView):
+class TextUploadView(UploadThrottleMixin, APIView):
     """
     文本录入接口
 
@@ -1681,7 +1705,7 @@ class ExtractFreshnessView(APIView):
         })
 
 
-class FileUploadView(APIView):
+class FileUploadView(UploadThrottleMixin, APIView):
     """
     文件直传上传接口（multipart/form-data）
 
@@ -1789,6 +1813,13 @@ class FileUploadView(APIView):
         file_bytes = uploaded_file.read()
         md5_hash = hashlib.md5(file_bytes).hexdigest()
 
+        # 魔数校验：文件头必须与扩展名一致，防止改扩展名伪装类型
+        from utils.file_signature import verify_file_signature
+        try:
+            verify_file_signature(ext, file_bytes[:64])
+        except ValueError as exc:
+            raise ValidationError({'file': str(exc)})
+
         # 上传到 OSS
         try:
             if not oss_client.bucket:
@@ -1807,13 +1838,13 @@ class FileUploadView(APIView):
         except oss2.exceptions.OssError as e:
             logger.error(f'OSS 服务端错误 oss_key={oss_key}: {e}')
             return Response(
-                {'detail': f'OSS 服务错误: {str(e)}', 'code': ErrorCode.OSS_SERVER_ERROR.value},
+                {'detail': 'OSS 服务异常，请稍后重试', 'code': ErrorCode.OSS_SERVER_ERROR.value},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
         except Exception as e:
             logger.error(f'OSS 文件上传失败 oss_key={oss_key}: {type(e).__name__}: {e}')
             return Response(
-                {'detail': f'文件上传失败: {str(e)}', 'code': ErrorCode.UPLOAD_FAILED.value},
+                {'detail': '文件上传失败，请稍后重试', 'code': ErrorCode.UPLOAD_FAILED.value},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
@@ -2001,7 +2032,7 @@ class FileUploadView(APIView):
         })
 
 
-class BatchFileUploadView(APIView):
+class BatchFileUploadView(UploadThrottleMixin, APIView):
     """
     多文件批量上传接口（multipart/form-data）
 
@@ -2125,6 +2156,17 @@ class BatchFileUploadView(APIView):
                 file_bytes = uploaded_file.read()
                 md5_hash = hashlib.md5(file_bytes).hexdigest()
 
+                # 魔数校验：文件头必须与扩展名一致
+                from utils.file_signature import verify_file_signature
+                try:
+                    verify_file_signature(ext, file_bytes[:64])
+                except ValueError as exc:
+                    failed_results.append({
+                        'file_name': file_name,
+                        'error': str(exc),
+                    })
+                    continue
+
                 # 上传到 OSS
                 if not oss_client.bucket:
                     logger.error('OSS Bucket 未初始化，批量上传中止')
@@ -2144,7 +2186,7 @@ class BatchFileUploadView(APIView):
                     logger.error(f'OSS 服务端错误 oss_key={oss_key}: {e}')
                     failed_results.append({
                         'file_name': file_name,
-                        'error': f'OSS 服务错误: {str(e)}',
+                        'error': 'OSS 服务异常，请稍后重试',
                     })
                     continue
 
@@ -2250,7 +2292,7 @@ class BatchFileUploadView(APIView):
                 logger.error(f'批量上传文件处理失败 file={file_name}: {type(e).__name__}: {e}')
                 failed_results.append({
                     'file_name': file_name,
-                    'error': str(e),
+                    'error': '文件处理失败，请稍后重试',
                 })
 
         # 5. 返回汇总结果

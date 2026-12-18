@@ -99,10 +99,12 @@ class KnowledgeDocSerializer(serializers.ModelSerializer):
         """签名预览 URL（无 attachment，浏览器内联显示）。
 
         与下载完全同权限口径——私密文档不会因为走预览路径而泄露；
-        签名有效期同样缩短为 1 小时。
+        签名有效期同样缩短为 1 小时。HTML/SVG 不提供内联预览地址，仅允许下载。
         """
         from utils.rag import can_access_document
         if not obj.oss_key:
+            return ''
+        if get_file_ext(obj.file_name, obj.file_type).lower() in ('html', 'htm', 'svg'):
             return ''
         if not can_access_document(self._user_context(), obj, mode='preview'):
             return ''

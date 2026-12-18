@@ -28,7 +28,8 @@ MIME_MAP = {
     # 图片
     'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
     'gif': 'image/gif', 'webp': 'image/webp', 'bmp': 'image/bmp',
-    'svg': 'image/svg+xml', 'ico': 'image/x-icon', 'tiff': 'image/tiff', 'tif': 'image/tiff',
+    # SVG 可携带脚本，按纯文本存储，防止内联浏览时执行
+    'svg': 'text/plain; charset=utf-8', 'ico': 'image/x-icon', 'tiff': 'image/tiff', 'tif': 'image/tiff',
     'psd': 'image/vnd.adobe.photoshop',
     # 音频
     'mp3': 'audio/mpeg', 'wav': 'audio/wav', 'ogg': 'audio/ogg',
@@ -46,7 +47,8 @@ MIME_MAP = {
     'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     # 文本 / 数据
     'txt': 'text/plain', 'md': 'text/markdown',
-    'html': 'text/html', 'htm': 'text/html',
+    # HTML 一律按纯文本存储，避免在 OSS 域内联浏览时执行脚本（存储型 XSS）
+    'html': 'text/plain; charset=utf-8', 'htm': 'text/plain; charset=utf-8',
     'csv': 'text/csv', 'json': 'application/json', 'xml': 'application/xml',
     'yaml': 'text/yaml', 'yml': 'text/yaml',
     # 压缩包 / 其它
@@ -245,6 +247,40 @@ class OSSClient:
         except Exception as e:
             logger.error(f'生成预览 URL 失败 oss_key={oss_key}: {e}')
             return ''
+
+    # ------------------------------------------------------------------
+    # 对象元信息校验（上传回调复核）
+    # ------------------------------------------------------------------
+    def stat_object(self, oss_key: str):
+        """读取 OSS 对象元信息；对象不存在或读取失败返回 None。"""
+        if not self.bucket:
+            return None
+        try:
+            res = self.bucket.head_object(oss_key)
+        except oss2.exceptions.OssError as e:
+            logger.warning(f'OSS head_object 失败 oss_key={oss_key}: {e}')
+            return None
+        except Exception as e:
+            logger.warning(f'OSS head_object 异常 oss_key={oss_key}: {e}')
+            return None
+        return {
+            'size': int(getattr(res, 'content_length', 0) or 0),
+            'etag': str(getattr(res, 'etag', '') or '').strip('"').lower(),
+        }
+
+    def read_object_head(self, oss_key: str, size: int = 64) -> bytes:
+        """读取 OSS 对象前 size 字节，用于魔数校验；失败返回 b''。"""
+        if not self.bucket:
+            return b''
+        try:
+            res = self.bucket.get_object(oss_key, byte_range=(0, size - 1))
+            try:
+                return res.read() or b''
+            finally:
+                res.close()
+        except Exception as e:
+            logger.warning(f'OSS 读取对象头部失败 oss_key={oss_key}: {e}')
+            return b''
 
     # ------------------------------------------------------------------
     # MD5 去重检查

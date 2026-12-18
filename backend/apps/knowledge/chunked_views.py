@@ -36,6 +36,7 @@ from .review import (
     initial_review_status,
 )
 from .serializers import ALLOWED_FILE_TYPES, FILE_SIZE_LIMITS, normalize_file_type
+from .throttles import UploadThrottleMixin
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +96,7 @@ def _md5_visible_duplicate(request_user, duplicate_doc):
 @extend_schema(
     summary='分片上传-初始化', tags=['文件上传'], operation_id='分片上传初始化',
 )
-class ChunkUploadInitView(APIView):
+class ChunkUploadInitView(UploadThrottleMixin, APIView):
     """
     POST /api/knowledge/upload/chunk/init/
     参数：file_md5 (str), filename (str), file_size (int, 可选)
@@ -197,7 +198,7 @@ class ChunkUploadInitView(APIView):
 @extend_schema(
     summary='分片上传-接收分片', tags=['文件上传'], operation_id='分片上传接收分片',
 )
-class ChunkUploadView(APIView):
+class ChunkUploadView(UploadThrottleMixin, APIView):
     """
     POST /api/knowledge/upload/chunk/ (multipart/form-data)
     参数：upload_id, chunk_index (从0开始), chunk_file (分片文件流)
@@ -246,7 +247,7 @@ class ChunkUploadView(APIView):
 @extend_schema(
     summary='分片上传-合并', tags=['文件上传'], operation_id='分片上传合并',
 )
-class ChunkMergeView(APIView):
+class ChunkMergeView(UploadThrottleMixin, APIView):
     """
     POST /api/knowledge/upload/chunk/merge/
     参数：upload_id, file_md5；可选 title / description / visibility /
@@ -312,8 +313,18 @@ class ChunkMergeView(APIView):
                 'duplicate': True,
             })
 
-        # 创建知识文档记录
+        # 复核合并后的 OSS 对象：实际大小与文件头魔数必须与声明一致
+        from utils.file_signature import verify_file_signature
+        oss_meta = oss_client.stat_object(session.oss_key)
+        if not oss_meta or int(oss_meta.get('size', -1)) != int(total_size):
+            raise ValidationError({'detail': '合并后的 OSS 对象大小与上传记录不一致'})
         ext = session.file_name.rsplit('.', 1)[-1].lower() if '.' in session.file_name else 'other'
+        try:
+            verify_file_signature(ext, oss_client.read_object_head(session.oss_key, 64))
+        except ValueError as exc:
+            raise ValidationError({'detail': str(exc)})
+
+        # 创建知识文档记录
         file_type = normalize_file_type(ext)
         visibility = request.data.get('visibility', 'public')
         if visibility not in ('public', 'private'):

@@ -375,9 +375,16 @@ class StsCallbackReviewTests(ReviewTestBase):
     CALLBACK_URL = '/api/knowledge/upload/callback/'
 
     def _callback(self, user):
+        from django.core.cache import cache
         self._auth(user)
+        oss_key = 'knowledge/college/1/2026-10/abcdef123456.pdf'
+        cache.set(f'sts_upload_{oss_key}', {
+            'user_id': user.id,
+            'md5': 'd41d8cd98f00b204e9800998ecf8427e',
+            'file_name': '直传.pdf',
+        }, timeout=600)
         return self.client.post(self.CALLBACK_URL, {
-            'oss_key': 'knowledge/college/1/2026-10/abcdef123456.pdf',
+            'oss_key': oss_key,
             'title': '直传文档',
             'file_name': '直传.pdf',
             'file_size': 1024,
@@ -390,6 +397,10 @@ class StsCallbackReviewTests(ReviewTestBase):
         with patch('apps.knowledge.views.oss_client') as mock_oss, \
                 patch('utils.celery_dispatcher.safe_delay') as mock_delay:
             mock_oss.check_duplicate.return_value = None
+            mock_oss.stat_object.return_value = {
+                'size': 1024, 'etag': 'd41d8cd98f00b204e9800998ecf8427e',
+            }
+            mock_oss.read_object_head.return_value = b'%PDF-1.7\n'
             resp = self._callback(self.dept_admin)
 
         self.assertEqual(resp.status_code, 200, resp.data)
@@ -401,6 +412,10 @@ class StsCallbackReviewTests(ReviewTestBase):
         with patch('apps.knowledge.views.oss_client') as mock_oss, \
                 patch('utils.celery_dispatcher.safe_delay') as mock_delay:
             mock_oss.check_duplicate.return_value = None
+            mock_oss.stat_object.return_value = {
+                'size': 1024, 'etag': 'd41d8cd98f00b204e9800998ecf8427e',
+            }
+            mock_oss.read_object_head.return_value = b'%PDF-1.7\n'
             resp = self._callback(self.super_admin)
 
         self.assertEqual(resp.status_code, 200, resp.data)
@@ -542,9 +557,19 @@ class PersonalSpaceTests(ReviewTestBase):
             'md5': 'd41d8cd98f00b204e9800998ecf8427e',
             'visibility': 'private',
         }
+        from django.core.cache import cache
+        cache.set(f'sts_upload_{payload["oss_key"]}', {
+            'user_id': self.super_admin.id,
+            'md5': payload['md5'],
+            'file_name': payload['file_name'],
+        }, timeout=600)
         with patch('apps.knowledge.views.oss_client') as mock_oss, \
                 patch('utils.celery_dispatcher.safe_delay'):
             mock_oss.check_duplicate.return_value = existing
+            mock_oss.stat_object.return_value = {
+                'size': 1024, 'etag': payload['md5'],
+            }
+            mock_oss.read_object_head.return_value = b'%PDF-1.7\n'
             resp = self.client.post('/api/knowledge/upload/callback/', payload, format='json')
 
         self.assertEqual(resp.status_code, 200, resp.data)
