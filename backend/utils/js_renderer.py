@@ -84,6 +84,12 @@ def render_page(url: str, timeout: int = None) -> Optional[str]:
         logger.debug('Playwright 未启用，跳过 JS 渲染')
         return None
 
+    from utils.web_fetcher import validate_target_url
+    ok, reason = validate_target_url(url)
+    if not ok:
+        logger.warning('Playwright 渲染目标未通过 SSRF 校验: %s - %s', url, reason)
+        return None
+
     timeout = timeout or PLAYWRIGHT_TIMEOUT
 
     try:

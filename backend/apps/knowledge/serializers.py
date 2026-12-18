@@ -57,8 +57,12 @@ class KnowledgeDocSerializer(serializers.ModelSerializer):
             'tags', 'relations',
         ]
         read_only_fields = [
-            'id', 'source_type', 'oss_key', 'file_name', 'file_type',
-            'file_size', 'md5_hash', 'page_count', 'uploader',
+            'id', 'source_type', 'source_url', 'visibility',
+            'oss_key', 'file_name', 'file_type', 'file_size', 'md5_hash',
+            'page_count', 'uploader', 'status',
+            'review_status', 'reviewer', 'reviewed_at', 'review_comment',
+            'is_sensitive', 'sensitive_checked', 'freshness_date',
+            'college', 'department', 'discipline', 'category',
             'chunk_count', 'created_at', 'updated_at', 'indexed_at',
             'index_error', 'index_attempts', 'index_started_at', 'failed_at',
             'folder', 'superseded_by', 'superseded_at',
@@ -134,6 +138,24 @@ class KnowledgeDocSerializer(serializers.ModelSerializer):
 
     def get_superseded_by_title(self, obj) -> str:
         return obj.superseded_by.title if obj.superseded_by_id else ''
+
+
+_DOC_EDITABLE_FIELDS = ('title', 'description', 'discipline', 'category', 'freshness_date')
+
+
+class KnowledgeDocUpdateSerializer(KnowledgeDocSerializer):
+    """文档元数据编辑序列化器。
+
+    仅允许修改标题、描述、学科方向、资源类型、内容截止日期；
+    审核状态、归属、可见性、状态、敏感标记等只能由审核/管理流程修改。
+    序列化输出仍沿用详情结构，避免编辑接口响应字段缺失。
+    """
+
+    class Meta(KnowledgeDocSerializer.Meta):
+        read_only_fields = [
+            field for field in KnowledgeDocSerializer.Meta.fields
+            if field not in _DOC_EDITABLE_FIELDS
+        ]
 
 
 class DocVersionCandidateSerializer(serializers.ModelSerializer):

@@ -9,10 +9,11 @@ import logging
 import re
 import socket
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -43,32 +44,51 @@ _BLOCKED_IP_NETWORKS += [
 ]
 
 
-def _is_blocked_ip(ip_str: str) -> bool:
-    """判断单个 IP 是否落入禁止访问段。"""
+def _normalize_ip(ip_str: str):
+    """解析 IP；IPv4-mapped IPv6（如 ::ffff:127.0.0.1）还原为 IPv4。"""
     try:
         ip = ipaddress.ip_address(ip_str.split('%')[0])
     except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    """判断单个 IP 是否落入禁止访问段。"""
+    ip = _normalize_ip(ip_str)
+    if ip is None:
         return True  # 无法解析的 IP 一律拦截
+    if not ip.is_global:
+        return True
     return any(ip in net for net in _BLOCKED_IP_NETWORKS)
 
 
-def validate_target_url(url: str) -> tuple[bool, str]:
-    """SSRF 防护：校验待抓取 URL 是否允许访问。
+def _resolve_safe_target(url: str):
+    """校验 URL 并固定本次请求使用的 IP。
 
     Returns:
-        (是否允许, 拒绝原因或空串)
+        (ok, reason, parts, ip_str)
     """
     try:
         parts = urlsplit(url)
     except ValueError as e:
-        return False, f'URL 格式非法: {e}'
+        return False, f'URL 格式非法: {e}', None, None
 
     if parts.scheme not in ('http', 'https'):
-        return False, f'仅支持 http/https 协议，收到: {parts.scheme or "(空)"}'
+        return False, f'仅支持 http/https 协议，收到: {parts.scheme or "(空)"}', None, None
     if not parts.hostname:
-        return False, 'URL 缺少主机名'
+        return False, 'URL 缺少主机名', None, None
     if parts.username or parts.password:
-        return False, 'URL 不允许包含用户凭据'
+        return False, 'URL 不允许包含用户凭据', None, None
+
+    try:
+        port = parts.port
+    except ValueError:
+        return False, 'URL 端口不合法', None, None
+    if port is not None and port not in (80, 443):
+        return False, f'仅允许 80/443 端口，收到: {port}', None, None
 
     host = parts.hostname
 
@@ -80,21 +100,82 @@ def validate_target_url(url: str) -> tuple[bool, str]:
 
     if literal_ip is not None:
         if _is_blocked_ip(host):
-            return False, f'禁止访问内网/保留地址: {host}'
-    else:
-        # 域名 → 解析全部 IP 并逐一校验（缓解 DNS rebinding）
-        try:
-            addrinfos = socket.getaddrinfo(host, None)
-        except OSError as e:
-            return False, f'域名解析失败: {e}'
-        resolved = {ai[4][0] for ai in addrinfos}
-        if not resolved:
-            return False, f'域名无法解析: {host}'
-        for ip_str in sorted(resolved):
-            if _is_blocked_ip(ip_str):
-                return False, f'域名 {host} 解析到禁止访问的地址: {ip_str}'
+            return False, f'禁止访问内网/保留地址: {host}', None, None
+        return True, '', parts, str(literal_ip)
 
-    return True, ''
+    # 域名 → 解析全部 IP 并逐一校验，随后固定使用其中一个地址连接
+    try:
+        addrinfos = socket.getaddrinfo(
+            host,
+            port or (443 if parts.scheme == 'https' else 80),
+            type=socket.SOCK_STREAM,
+        )
+    except OSError as e:
+        return False, f'域名解析失败: {e}', None, None
+    resolved = sorted({ai[4][0] for ai in addrinfos})
+    if not resolved:
+        return False, f'域名无法解析: {host}', None, None
+    for ip_str in resolved:
+        if _is_blocked_ip(ip_str):
+            return False, f'域名 {host} 解析到禁止访问的地址: {ip_str}', None, None
+
+    return True, '', parts, resolved[0]
+
+
+def validate_target_url(url: str) -> tuple[bool, str]:
+    """SSRF 防护：校验待抓取 URL 是否允许访问。
+
+    Returns:
+        (是否允许, 拒绝原因或空串)
+    """
+    ok, reason, _parts, _ip = _resolve_safe_target(url)
+    return ok, reason
+
+
+class _PinnedHTTPSAdapter(HTTPAdapter):
+    """把 HTTPS 连接固定到已校验 IP，同时保留原域名的 SNI 与证书校验。"""
+
+    def __init__(self, server_hostname: str, **kwargs):
+        self._server_hostname = server_hostname
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs['server_hostname'] = self._server_hostname
+        pool_kwargs['assert_hostname'] = self._server_hostname
+        return super().init_poolmanager(connections, maxsize, block, **pool_kwargs)
+
+
+def _request_once(url: str, timeout: int):
+    """对已校验并固定 IP 的目标发起一次不跟随重定向的 GET 请求。"""
+    ok, reason, parts, ip = _resolve_safe_target(url)
+    if not ok:
+        raise ValueError(reason)
+
+    ip_host = f'[{ip}]' if ':' in ip else ip
+    netloc = f'{ip_host}:{parts.port}' if parts.port is not None else ip_host
+    ip_url = urlunsplit((parts.scheme, netloc, parts.path or '/', parts.query, ''))
+
+    headers = dict(HEADERS)
+    host_header = parts.hostname
+    if parts.port is not None:
+        host_header = f'{host_header}:{parts.port}'
+    headers['Host'] = host_header
+
+    session = requests.Session()
+    session.trust_env = False  # 不读取环境代理，避免代理绕过 SSRF 校验
+    if parts.scheme == 'https':
+        session.mount('https://', _PinnedHTTPSAdapter(parts.hostname))
+    else:
+        session.mount('http://', HTTPAdapter())
+    try:
+        return session.get(
+            ip_url,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+    finally:
+        session.close()
 
 
 def _assert_safe_url(url: str) -> None:
@@ -117,11 +198,13 @@ REQUEST_TIMEOUT = 15
 MAX_CONTENT_CHARS = 6000  # 单页最多取前 6000 字
 
 
-def fetch_page(url: str) -> Optional[str]:
+def fetch_page(url: str, allow_playwright: bool = True) -> Optional[str]:
     """抓取单页并提取正文（纯文本），供 LLM 实时分析。
 
     Args:
         url: 目标网页 URL
+        allow_playwright: 是否允许 Playwright 兜底渲染。用户问题触发的抓取应传 False，
+            避免浏览器再次解析域名绕过 SSRF 校验。
 
     Returns:
         提取的正文文本，失败返回 None
@@ -133,18 +216,14 @@ def fetch_page(url: str) -> Optional[str]:
         return None
 
     try:
-        resp = requests.get(
-            url, headers=HEADERS, timeout=REQUEST_TIMEOUT,
-            # 不允许自动跟随重定向，重定向目标也需逐个校验（由调用方用 session 控制）
-            allow_redirects=False,
-        )
+        resp = _request_once(url, REQUEST_TIMEOUT)
         resp.raise_for_status()
         resp.encoding = resp.apparent_encoding or 'utf-8'
     except Exception as e:
         logger.warning(f'网页抓取失败: {url} - {e}')
         return None
 
-    # 手动跟随最多 3 次重定向，每次均做 SSRF 校验
+    # 手动跟随最多 3 次重定向，每次均做 SSRF 校验并固定目标 IP
     for _ in range(3):
         location = resp.headers.get('Location')
         if not location or resp.status_code not in (301, 302, 303, 307, 308):
@@ -155,9 +234,7 @@ def fetch_page(url: str) -> Optional[str]:
             logger.warning(f'SSRF 拦截（重定向）: {next_url} - {reason}')
             return None
         try:
-            resp = requests.get(
-                next_url, headers=HEADERS, timeout=REQUEST_TIMEOUT, allow_redirects=False,
-            )
+            resp = _request_once(next_url, REQUEST_TIMEOUT)
             resp.raise_for_status()
             resp.encoding = resp.apparent_encoding or 'utf-8'
         except Exception as e:
@@ -170,10 +247,13 @@ def fetch_page(url: str) -> Optional[str]:
     # 检测 JS 渲染页面，尝试 Playwright 兜底
     from utils.js_renderer import is_js_rendered, render_page
     if is_js_rendered(html):
-        logger.info('检测到 JS 渲染页面，尝试 Playwright: %s', url)
-        rendered = render_page(url)
-        if rendered:
-            html = rendered
+        if allow_playwright:
+            logger.info('检测到 JS 渲染页面，尝试 Playwright: %s', url)
+            rendered = render_page(url)
+            if rendered:
+                html = rendered
+        else:
+            logger.info('检测到 JS 渲染页面，但用户触发抓取已禁用 Playwright: %s', url)
 
     soup = BeautifulSoup(html, 'lxml')
 

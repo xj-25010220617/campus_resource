@@ -236,17 +236,26 @@ def index_document_task(self, doc_id: int):
     """
     from django.utils import timezone
 
-    from apps.knowledge.extractor import extract_text_from_oss_detailed
     from apps.knowledge.models import DocChunk, KnowledgeDoc
-    from apps.knowledge.utils import chunk_document, chunk_records, contextual_embed_text
-    from utils.llm import llm_client
-    from utils.milvus import milvus_client
 
     try:
         doc = KnowledgeDoc.objects.get(id=doc_id)
     except KnowledgeDoc.DoesNotExist:
         logger.warning(f'index_document_task: doc_id={doc_id} 不存在')
         return None
+
+    # 先审后索引：未通过审核的文档禁止解析/向量化（重索引脚本等内部入口也受保护）
+    if doc.review_status != 'approved':
+        logger.warning(
+            'index_document_task 跳过未审核文档 doc_id=%s review_status=%s',
+            doc_id, doc.review_status,
+        )
+        return None
+
+    from apps.knowledge.extractor import extract_text_from_oss_detailed
+    from apps.knowledge.utils import chunk_document, chunk_records, contextual_embed_text
+    from utils.llm import llm_client
+    from utils.milvus import milvus_client
 
     # Celery 绑定任务提供 request.retries；本地同步降级时使用 0 次重试作为默认值。
     task_request = getattr(self, 'request', None)

@@ -188,6 +188,9 @@ SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(hours=2),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
     'AUTH_HEADER_TYPES': ('Bearer',),
+    # 密码变更后旧 Token 自动失效：签发时写入 password 哈希校验声明，
+    # 认证/刷新时与当前 user.password 比对（无需额外数据库字段）。
+    'CHECK_REVOKE_TOKEN': True,
     # 刷新 refresh 时自动轮换并把旧 refresh token 加入黑名单
     'ROTATE_REFRESH_TOKENS': True,
     'BLACKLIST_AFTER_ROTATION': True,

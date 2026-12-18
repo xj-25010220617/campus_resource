@@ -1,6 +1,6 @@
 from django.urls import path
-from rest_framework_simplejwt.views import TokenRefreshView
 
+from .token_views import VersionedTokenRefreshView
 from .views import (
     DingtalkCallbackView,
     DingtalkQrView,
@@ -18,7 +18,7 @@ from .views import (
 urlpatterns = [
     # JWT 认证
     path('login/', LoggedTokenObtainPairView.as_view(), name='token_obtain_pair'),
-    path('refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+    path('refresh/', VersionedTokenRefreshView.as_view(), name='token_refresh'),
     path('logout/', LogoutView.as_view(), name='auth_logout'),
 
     # 个人信息

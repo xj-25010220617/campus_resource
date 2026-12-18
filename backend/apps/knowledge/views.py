@@ -62,6 +62,7 @@ from .serializers import (
     KeywordSerializer,
     KnowledgeDocListSerializer,
     KnowledgeDocSerializer,
+    KnowledgeDocUpdateSerializer,
     normalize_file_type,
     TagSerializer,
     TextUploadSerializer,
@@ -338,6 +339,11 @@ class KnowledgeDocDetailView(generics.RetrieveUpdateAPIView):
     """
     serializer_class = KnowledgeDocSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_serializer_class(self):
+        if self.request.method in ('PUT', 'PATCH'):
+            return KnowledgeDocUpdateSerializer
+        return KnowledgeDocSerializer
 
     def get_queryset(self):
         user = self.request.user

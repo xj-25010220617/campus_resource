@@ -1350,8 +1350,8 @@ class AskView(APIView):
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        # 抓取
-        page_text = fetch_page(url)
+        # 抓取（用户触发的网页分析禁用 Playwright，避免浏览器二次解析绕过 SSRF 校验）
+        page_text = fetch_page(url, allow_playwright=False)
         if not page_text or len(page_text) < 500:
             # 网页抓取失败或内容太少（JS渲染页），走内建知识库
             logger.info(f'网页内容不足({len(page_text) if page_text else 0}字)，走内建知识库')

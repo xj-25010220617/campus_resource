@@ -259,14 +259,8 @@ class ChangePasswordView(APIView):
         )
         serializer.is_valid(raise_exception=True)
         request.user.set_password(serializer.validated_data['new_password'])
-        request.user.save()
-        logger.info('用户 %s 修改了密码，强制登出', request.user.username)
-        # 密码变更后，已签发的 access token 最长还有 2 小时有效（
-        # 见 SIMPLE_JWT.ACCESS_TOKEN_LIFETIME）。后端目前未实现 per-user
-        # token 撤销（需引入 User.jwt_version + 自定义认证类），此处返回
-        # force_logout 提示前端强制跳转登录页，用户体验上等同于立即失效。
-        # TODO（P1）: 为 User 加 jwt_version 字段，在 JWT payload 携带并
-        # 在认证层校验，实现改密/禁用账号后所有已签发 Token 立即失效。
+        request.user.save(update_fields=['password'])
+        logger.info('用户 %s 修改了密码，旧 Token 已失效', request.user.username)
         return Response(
             {
                 'detail': '密码修改成功，请重新登录',

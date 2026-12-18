@@ -145,8 +145,11 @@ def reindex_all():
         print('没有文档，退出。')
         return
 
-    # 排除正在上传的会话态（若存在）；其余一律重索引（含 failed/已索引）
-    docs = KnowledgeDoc.objects.filter(~Q(status='uploading')).order_by('id')
+    # 排除正在上传的会话态（若存在）；仅重索引已审核通过的文档
+    docs = KnowledgeDoc.objects.filter(
+        ~Q(status='uploading'),
+        review_status='approved',
+    ).order_by('id')
     n = docs.count()
 
     success_count = 0

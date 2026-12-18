@@ -295,12 +295,12 @@ class FAQGenerationLogListView(generics.ListAPIView):
     GET /api/faq/generation-logs/
     FAQ 自动生成日志列表
 
-    权限：IsFAQAdmin（super_admin / college_admin / dept_admin / admin）
+    权限：仅 super_admin（包含失败堆栈，不向普通管理员开放）
     按 started_at 倒序，分页由 settings.DEFAULT_PAGINATION_CLASS 控制
     支持 status 过滤：?status=running|completed|failed
     """
     serializer_class = FAQGenerationLogSerializer
-    permission_classes = [permissions.IsAuthenticated, IsFAQAdmin]
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
 
     def get_queryset(self):
         qs = FAQGenerationLog.objects.all().order_by('-started_at')
@@ -322,7 +322,7 @@ class FAQGenerationLogDetailView(generics.RetrieveAPIView):
     """
     queryset = FAQGenerationLog.objects.all()
     serializer_class = FAQGenerationLogSerializer
-    permission_classes = [permissions.IsAuthenticated, IsFAQAdmin]
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
     lookup_field = 'pk'
 
 
