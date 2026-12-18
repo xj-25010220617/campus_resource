@@ -23,6 +23,8 @@ from urllib.parse import urljoin, urlparse, unquote
 import requests
 from bs4 import BeautifulSoup
 
+from utils.safe_http import make_safe_session
+
 logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------
@@ -267,7 +269,10 @@ def _normalize_url(href: str, base: str) -> Optional[str]:
     full = urljoin(base, href)
     # 只保留同域链接（或子域）
     parsed = urlparse(full)
-    if not parsed.netloc.endswith("nsu.edu.cn"):
+    if parsed.scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    if host != "nsu.edu.cn" and not host.endswith(".nsu.edu.cn"):
         return None
     # 去掉 fragment
     clean = full.split("#")[0]
@@ -483,8 +488,8 @@ class NeusoftSpider:
         max_images_per_page: int = MAX_IMAGES_PER_PAGE,
     ):
         self.base_url = base_url.rstrip("/")
-        self.session = requests.Session()
-        self.session.headers.update(HEADERS)
+        # 统一安全出站：固定 DNS、禁代理、逐跳重定向校验，防止被页面/附件链接诱导访问内网
+        self.session = make_safe_session(HEADERS)
         self.seen_urls: Set[str] = set()
         self.seen_hashes: Set[str] = set()  # 内容去重
         # 附件下载：总开关 / 扩展名白名单 / 单次运行附件上限

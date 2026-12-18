@@ -22,7 +22,7 @@ class WebFetcherSecurityTests(SimpleTestCase):
         self.assertFalse(_is_blocked_ip('1.1.1.1'))
 
     def test_literal_mapped_ip_rejected_without_dns(self):
-        with patch('utils.web_fetcher.socket.getaddrinfo') as mock_dns:
+        with patch('utils.safe_http.socket.getaddrinfo') as mock_dns:
             ok, _reason = validate_target_url('http://[::ffff:169.254.169.254]/latest/meta-data/')
             self.assertFalse(ok)
             mock_dns.assert_not_called()
@@ -32,7 +32,7 @@ class WebFetcherSecurityTests(SimpleTestCase):
         self.assertFalse(ok)
         self.assertIn('80/443', reason)
 
-    @patch('utils.web_fetcher.socket.getaddrinfo')
+    @patch('utils.safe_http.socket.getaddrinfo')
     def test_domain_resolving_to_mapped_ip_blocked(self, mock_dns):
         mock_dns.return_value = [
             (10, 1, 6, '', ('::ffff:127.0.0.1', 0, 0, 0)),
@@ -41,7 +41,7 @@ class WebFetcherSecurityTests(SimpleTestCase):
         self.assertFalse(ok)
         self.assertIn('禁止访问', reason)
 
-    @patch('utils.web_fetcher.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('8.8.8.8', 0))])
+    @patch('utils.safe_http.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('8.8.8.8', 0))])
     @patch('utils.web_fetcher._request_once')
     def test_redirect_to_internal_blocked(self, mock_request, _mock_dns):
         class FakeResp:

@@ -84,10 +84,11 @@ def render_page(url: str, timeout: int = None) -> Optional[str]:
         logger.debug('Playwright 未启用，跳过 JS 渲染')
         return None
 
-    from utils.web_fetcher import validate_target_url
+    # SSRF 防护：初始 URL 先校验；页面内的重定向与子资源由下方路由拦截统一校验
+    from utils.safe_http import validate_target_url
     ok, reason = validate_target_url(url)
     if not ok:
-        logger.warning('Playwright 渲染目标未通过 SSRF 校验: %s - %s', url, reason)
+        logger.warning('SSRF 拦截（Playwright）: %s - %s', url, reason)
         return None
 
     timeout = timeout or PLAYWRIGHT_TIMEOUT
@@ -101,13 +102,41 @@ def render_page(url: str, timeout: int = None) -> Optional[str]:
         )
         return None
 
+    def _route_guard(route):
+        req_url = route.request.url
+        if req_url.startswith(('data:', 'blob:', 'about:')):
+            route.continue_()
+            return
+        allowed, why = validate_target_url(req_url)
+        if not allowed:
+            logger.warning('SSRF 拦截（Playwright 子请求）: %s - %s', req_url, why)
+            route.abort()
+            return
+        route.continue_()
+
+    browser = None
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=PLAYWRIGHT_HEADLESS)
+            # 禁用浏览器代理，避免环境代理绕过校验
+            browser = p.chromium.launch(headless=PLAYWRIGHT_HEADLESS, args=['--no-proxy-server'])
             page = browser.new_page()
+            # 拦截页面内所有请求（含重定向目标、图片、脚本、XHR 等）
+            page.route('**/*', _route_guard)
+            try:
+                ws_guard = getattr(page, 'route_web_socket', None)
+                if ws_guard:
+                    def _ws_route(ws):
+                        allowed, why = validate_target_url(ws.url)
+                        if not allowed:
+                            logger.warning('SSRF 拦截（Playwright WebSocket）: %s - %s', ws.url, why)
+                            ws.close()
+                            return
+                        ws.connect_to_server()
+                    ws_guard('**/*', _ws_route)
+            except Exception:
+                pass
             page.goto(url, wait_until='networkidle', timeout=timeout)
             html = page.content()
-            browser.close()
             logger.info(
                 'Playwright 渲染成功: %s (%d 字符)', url, len(html),
             )
@@ -115,3 +144,9 @@ def render_page(url: str, timeout: int = None) -> Optional[str]:
     except Exception as e:
         logger.warning('Playwright 渲染失败: %s - %s', url, e)
         return None
+    finally:
+        try:
+            if browser is not None:
+                browser.close()
+        except Exception:
+            pass
