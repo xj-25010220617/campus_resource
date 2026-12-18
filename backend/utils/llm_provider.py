@@ -213,24 +213,52 @@ class QwenProvider(LLMProvider):
             last_error = None
             for attempt in range(retries):
                 try:
-                    body = {
-                        'model': model or self.chat_model,
-                        'messages': messages,
-                        'temperature': temperature,
-                        'max_tokens': max_tokens,
-                        'stream': False,
-                    }
-                    body.update(self.thinking_off_body)
-                    resp = ExternalClient.post(
-                        'llm_chat',
-                        f'{self.base_url}/v1/chat/completions',
-                        headers=self.headers,
-                        json=body,
-                        **request_kwargs,
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
-                    return data['choices'][0]['message']['content']
+                    # 学校推理模型偶尔不遵守关思考参数，会在正文前先思考；
+                    # 小 max_tokens 会被思考吃满，导致空 content 或半截 JSON。
+                    # 对 ≤512 的小任务调用，被 length 截断时自动放大预算重试。
+                    call_max_tokens = max_tokens
+                    for _escalate in range(3):
+                        body = {
+                            'model': model or self.chat_model,
+                            'messages': messages,
+                            'temperature': temperature,
+                            'max_tokens': call_max_tokens,
+                            'stream': False,
+                        }
+                        body.update(self.thinking_off_body)
+                        resp = ExternalClient.post(
+                            'llm_chat',
+                            f'{self.base_url}/v1/chat/completions',
+                            headers=self.headers,
+                            json=body,
+                            **request_kwargs,
+                        )
+                        resp.raise_for_status()
+                        data = resp.json()
+                        choices = data.get('choices') or []
+                        msg = (choices[0].get('message') or {}) if choices else {}
+                        finish_reason = choices[0].get('finish_reason') if choices else None
+                        content = msg.get('content')
+
+                        if (finish_reason == 'length' and call_max_tokens <= 512
+                                and call_max_tokens < 1024):
+                            call_max_tokens = min(call_max_tokens * 4, 1024)
+                            logger.info(
+                                'Chat 输出被截断(finish_reason=length)，max_tokens 放大至 %d 重试',
+                                call_max_tokens,
+                            )
+                            continue
+                        if not content:
+                            logger.warning(
+                                'Chat 返回空内容 finish_reason=%s usage=%s',
+                                finish_reason, data.get('usage'),
+                            )
+                            last_error = 'empty content'
+                            break
+                        return content
+                    else:
+                        last_error = 'truncated output'
+                        break
                 except requests.HTTPError as e:
                     # 4xx/5xx 重试只会放大排队压力，直接失败交给上层降级
                     last_error = e
@@ -287,7 +315,12 @@ class QwenProvider(LLMProvider):
                     )
                     resp.raise_for_status()
                     data = resp.json()
-                    return data['choices'][0]['message']['content']
+                    content = ((data.get('choices') or [{}])[0].get('message') or {}).get('content')
+                    if not content:
+                        logger.warning('Vision 返回空内容')
+                        last_error = 'empty content'
+                        break
+                    return content
                 except requests.HTTPError as e:
                     last_error = e
                     logger.warning(f'Vision HTTP 错误 (attempt {attempt+1}/{retries}): {e}')
