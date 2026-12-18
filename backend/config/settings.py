@@ -32,7 +32,27 @@ if not DEBUG and SECRET_KEY == _DEV_SECRET_KEY:
         '生产环境必须显式设置 SECRET_KEY，禁止使用默认开发密钥'
     )
 
-ALLOWED_HOSTS = config('ALLOWED_HOSTS', default='*').split(',')
+ALLOWED_HOSTS = [
+    host.strip() for host in config('ALLOWED_HOSTS', default='*').split(',') if host.strip()
+]
+
+# 生产环境必须显式配置 ALLOWED_HOSTS，禁止使用通配符（漏配即放开会带来 Host 头攻击风险）
+if ENVIRONMENT == 'production' and ('*' in ALLOWED_HOSTS or not ALLOWED_HOSTS):
+    from django.core.exceptions import ImproperlyConfigured
+    raise ImproperlyConfigured(
+        '生产环境必须显式配置 ALLOWED_HOSTS，禁止使用通配符 *'
+    )
+
+# 生产环境安全响应头与 Cookie（TLS 由反向代理终止时通过 X-Forwarded-Proto 识别）
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = 'same-origin'
+    X_FRAME_OPTIONS = 'DENY'
+    SECURE_HSTS_SECONDS = int(config('SECURE_HSTS_SECONDS', default='31536000'))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
 
 # Application definition
 INSTALLED_APPS = [

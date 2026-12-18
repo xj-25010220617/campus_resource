@@ -1,4 +1,10 @@
-﻿from .settings import *
+import os
+
+# 测试环境使用明确的 test 标识，避免误触发生产环境的 ALLOWED_HOSTS 强制校验
+os.environ.setdefault('ENVIRONMENT', 'test')
+os.environ.setdefault('ALLOWED_HOSTS', 'testserver,localhost,127.0.0.1')
+
+from .settings import *
 
 DATABASES = {
     "default": {
